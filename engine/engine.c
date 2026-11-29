@@ -37,19 +37,29 @@ const char *engine_quic_filter(void)
            "udp.PayloadLength >= 1200 and udp.Payload[0] >= 192";
 }
 
+static void filter_add(const char *clause, const char **sep)
+{
+    strcat_s(g_filter, sizeof g_filter, *sep);
+    strcat_s(g_filter, sizeof g_filter, clause);
+    *sep = " or ";
+}
+
 const char *engine_filter(void)
 {
-    strcpy_s(g_filter, sizeof g_filter,
-             "outbound and !loopback and ("
-             "(tcp.DstPort == 443 and tcp.PayloadLength > 5 and "
-             "tcp.Payload[0] == 22 and tcp.Payload[5] == 1)");
+    const char *sep = "";
+
+    strcpy_s(g_filter, sizeof g_filter, "outbound and !loopback and (");
+    if (g_opts.tls)
+        filter_add("(tcp.DstPort == 443 and tcp.PayloadLength > 5 and "
+                   "tcp.Payload[0] == 22 and tcp.Payload[5] == 1)", &sep);
     if (g_opts.http)
-        strcat_s(g_filter, sizeof g_filter,
-                 " or (tcp.DstPort == 80 and tcp.PayloadLength > 4 and "
-                 "(tcp.Payload32[0] == 0x47455420 or tcp.Payload32[0] == 0x504F5354 or "
-                 "tcp.Payload32[0] == 0x48454144 or tcp.Payload32[0] == 0x50555420))");
+        filter_add("(tcp.DstPort == 80 and tcp.PayloadLength > 4 and "
+                   "(tcp.Payload32[0] == 0x47455420 or tcp.Payload32[0] == 0x504F5354 or "
+                   "tcp.Payload32[0] == 0x48454144 or tcp.Payload32[0] == 0x50555420))", &sep);
     if (g_opts.dns)
-        strcat_s(g_filter, sizeof g_filter, " or (udp.DstPort == 53 and udp.PayloadLength > 12)");
+        filter_add("(udp.DstPort == 53 and udp.PayloadLength > 12)", &sep);
+    if (!sep[0])
+        filter_add("false", &sep);             /* nothing to capture: the engine just waits */
     strcat_s(g_filter, sizeof g_filter, ")");
     return g_filter;
 }
@@ -85,6 +95,14 @@ UINT build_segment(UINT8 *out, UINT cap, const UINT8 *pkt, UINT hdr_len, UINT tc
     return total;
 }
 
+/* Turns a valid TCP checksum into an invalid one. Subtracting 1 is not enough: in ones'-complement
+ * arithmetic 0x0000 and 0xFFFF are the same number, so a checksum of 0x0000 would stay valid and
+ * the server would accept the decoy. Flipping fixed bits never lands on an equivalent value. */
+void break_checksum(PWINDIVERT_TCPHDR tcp)
+{
+    tcp->Checksum = (UINT16)(tcp->Checksum ^ 0x5555);
+}
+
 static void send_segment(const UINT8 *pkt, UINT hdr_len, UINT tcp_off, const WINDIVERT_ADDRESS *addr,
                          const UINT8 *payload, UINT plen, UINT32 seq_off,
                          int ttl, int badsum, int badseq)
@@ -96,10 +114,8 @@ static void send_segment(const UINT8 *pkt, UINT hdr_len, UINT tcp_off, const WIN
     if (len == 0)
         return;
     WinDivertHelperCalcChecksums(buf, len, &a, 0);
-    if (badsum) {
-        PWINDIVERT_TCPHDR tcp = (PWINDIVERT_TCPHDR)(buf + tcp_off);
-        tcp->Checksum = bswap16((UINT16)(bswap16(tcp->Checksum) - 1));
-    }
+    if (badsum)
+        break_checksum((PWINDIVERT_TCPHDR)(buf + tcp_off));
     WinDivertSend(g_main, buf, len, NULL, &a);
 }
 
@@ -247,7 +263,8 @@ int engine_run(void)
             log_event("warning: could not block QUIC (error %lu)\n", GetLastError());
     }
 
-    log_event("GhostDPI engine %s running (dns=%s, quic=%s)\n", GHOSTDPI_VERSION,
+    log_event("GhostDPI engine %s running (desync=%s, dns=%s, quic=%s)\n", GHOSTDPI_VERSION,
+              g_opts.tls || g_opts.http ? "on" : "off",
               g_opts.dns ? dns_active_profile() : "off", g_opts.block_quic ? "on" : "off");
     while (!g_stop) {
         PWINDIVERT_UDPHDR udp = NULL;

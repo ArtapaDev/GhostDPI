@@ -89,16 +89,60 @@ static void test_segments(void)
     (void)len;
 }
 
+/* Ones'-complement sum over the IPv4 pseudo-header and the TCP segment: 0xFFFF when valid. */
+static int tcp_checksum_valid(const UINT8 *pkt, UINT len)
+{
+    const UINT8 *t = pkt + 20;
+    UINT tcp_len = len - 20, i;
+    UINT32 sum = 6 + tcp_len;                  /* protocol and TCP length */
+
+    for (i = 12; i < 20; i += 2) sum += (UINT32)((pkt[i] << 8) | pkt[i + 1]);
+    for (i = 0; i + 1 < tcp_len; i += 2) sum += (UINT32)((t[i] << 8) | t[i + 1]);
+    if (tcp_len & 1) sum += (UINT32)t[tcp_len - 1] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return sum == 0xFFFF;
+}
+
+static void test_checksum(void)
+{
+    UINT8 pkt[100], data[16];
+    UINT len, i;
+    int broken = 1;
+
+    /* Every 16-bit value of the first word makes every checksum value appear once, 0x0000 too:
+     * in ones'-complement arithmetic 0x0000 and 0xFFFF are the same number. */
+    for (i = 0; i <= 0xFFFF && broken; i++) {
+        memset(data, 0x5a, sizeof data);
+        data[0] = (UINT8)(i >> 8); data[1] = (UINT8)i;
+        len = make_tcp_packet(pkt, data, sizeof data);
+        if (!tcp_checksum_valid(pkt, len)) broken = 0;
+        break_checksum((PWINDIVERT_TCPHDR)(pkt + 20));
+        if (tcp_checksum_valid(pkt, len)) broken = 0;
+    }
+    check(broken, "a decoy with a broken checksum never carries a valid one");
+}
+
 static void test_filter(void)
 {
-    const char *err = NULL;
+    const char *err = NULL, *f;
     UINT pos = 0;
+    int tls = g_opts.tls, http = g_opts.http, dns = g_opts.dns;
     BOOL ok = WinDivertHelperCompileFilter(engine_filter(), WINDIVERT_LAYER_NETWORK, NULL, 0, &err, &pos);
     if (!ok) printf("      filter error at %u: %s\n", pos, err ? err : "?");
     check(ok, "packet filter compiles");
     check(WinDivertHelperCompileFilter(engine_quic_filter(),
                                        WINDIVERT_LAYER_NETWORK, NULL, 0, NULL, NULL),
           "QUIC Initial filter compiles");
+
+    g_opts.tls = 0; g_opts.http = 0; g_opts.dns = 1;
+    f = engine_filter();
+    check(strstr(f, "tcp") == NULL && strstr(f, "udp.DstPort == 53") != NULL &&
+          WinDivertHelperCompileFilter(f, WINDIVERT_LAYER_NETWORK, NULL, 0, NULL, NULL),
+          "direct mode captures DNS queries only");
+    g_opts.dns = 0;
+    check(WinDivertHelperCompileFilter(engine_filter(), WINDIVERT_LAYER_NETWORK, NULL, 0, NULL, NULL),
+          "a filter with nothing to capture still compiles");
+    g_opts.tls = tls; g_opts.http = http; g_opts.dns = dns;
 }
 
 static void test_hostlist(void)
@@ -176,6 +220,18 @@ static void test_dns_offline(void)
           "DNS profile names validated");
 }
 
+static void test_dns_default(void)
+{
+    const char *saved = g_opts.dns_profile;
+    int ok = saved && strcmp(saved, "cloudflare") == 0;   /* the command-line default */
+
+    g_opts.dns_profile = NULL;                          /* and the fallback when none is named */
+    ok = dns_init() && ok && strcmp(dns_active_profile(), "cloudflare") == 0;
+    dns_shutdown();
+    g_opts.dns_profile = saved;
+    check(ok, "DNS-over-HTTPS defaults to Cloudflare");
+}
+
 static void test_dns_online(void)
 {
     UINT8 q[300], a[4096];
@@ -185,15 +241,20 @@ static void test_dns_online(void)
     DWORD t0;
 
     q[0] = q[1] = 0;
-    g_opts.dns_profile = "standard";
+    g_opts.dns_profile = NULL;                 /* the default profile, Cloudflare */
     check(dns_init(), "WinHTTP ready");
     t0 = GetTickCount();
     check(doh_query(q, qlen, a, sizeof a, &alen) && (a[3] & 0x0F) == 0 && (a[6] | a[7]) != 0,
-          "DNS-over-HTTPS answers a lookup");
+          "DNS-over-HTTPS answers a lookup (Cloudflare)");
     printf("      first answer in %lu ms\n", GetTickCount() - t0);
     t0 = GetTickCount();
     check(doh_query(q, qlen, a, sizeof a, &alen), "second query reuses the connection");
     printf("      second answer in %lu ms\n", GetTickCount() - t0);
+    dns_shutdown();
+
+    g_opts.dns_profile = "standard";
+    check(dns_init() && doh_query(q, qlen, a, sizeof a, &alen) && (a[3] & 0x0F) == 0,
+          "standard DNS profile (Cloudflare, Google, Quad9) answers a lookup");
     dns_shutdown();
 
     g_opts.dns_profile = "adblock";
@@ -283,9 +344,11 @@ int selftest_run(int with_network)
     printf("GhostDPI engine %s self-test\n", GHOSTDPI_VERSION);
     test_tls();
     test_segments();
+    test_checksum();
     test_filter();
     test_hostlist();
     test_dns_offline();
+    test_dns_default();
     if (with_network) { test_dns_online(); test_dns_burst(); }
     printf(g_failed ? "SELFTEST FAILED (%d)\n" : "SELFTEST OK\n", g_failed);
     return g_failed ? 1 : 0;

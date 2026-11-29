@@ -22,13 +22,14 @@ typedef struct {
     const wchar_t *paths[MAX_SERVERS];
 } doh_profile;
 
-/* Addressed by IP with verified IP TLS certificates: reaching them needs no DNS lookup. */
+/* Addressed by IP with verified IP TLS certificates: reaching them needs no DNS lookup.
+ * The first profile is the default. */
 static const doh_profile PROFILES[] = {
+    { "cloudflare", 2, { L"1.1.1.1",      L"1.0.0.1",         NULL },
+                       { L"/dns-query",   L"/dns-query",      NULL } },
     { "standard",   3, { L"1.1.1.1",      L"8.8.8.8",         L"9.9.9.9" },
                        { L"/dns-query",   L"/dns-query",      L"/dns-query" } },
     { "adblock",    2, { L"94.140.14.14", L"94.140.15.15",    NULL },
-                       { L"/dns-query",   L"/dns-query",      NULL } },
-    { "cloudflare", 2, { L"1.1.1.1",      L"1.0.0.1",         NULL },
                        { L"/dns-query",   L"/dns-query",      NULL } },
     { "google",     2, { L"8.8.8.8",      L"8.8.4.4",         NULL },
                        { L"/dns-query",   L"/dns-query",      NULL } },
@@ -69,7 +70,7 @@ static const doh_profile *find_profile(const char *name)
     if (!name || !name[0])
         return &PROFILES[0];
     if (_stricmp(name, "adguard") == 0)
-        return &PROFILES[1];
+        name = "adblock";
     for (i = 0; i < PROFILE_COUNT; i++)
         if (_stricmp(PROFILES[i].name, name) == 0)
             return &PROFILES[i];

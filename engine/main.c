@@ -17,11 +17,12 @@ ghost_opts g_opts = {
     0, 0,   /* fake_badsum, fake_badseq */
     0,      /* fake_ttl */
     1,      /* fake_repeat */
+    1,      /* tls */
     1,      /* http */
     1,      /* block_quic */
     1,      /* dns */
     0,      /* verbose */
-    "standard", /* dns_profile */
+    "cloudflare", /* dns_profile */
     NULL,   /* exclude_file */
     NULL,   /* include_file */
     NULL,   /* log_file */
@@ -100,10 +101,11 @@ static void usage(void)
         "  --fake-badseq         send a decoy request with an old sequence number\n"
         "  --fake-ttl N          TTL of the decoys (alone: a decoy that expires on the way)\n"
         "  --fake-repeat N       send each decoy N times (default 1)\n"
+        "  --no-tls              leave HTTPS (TLS) connections alone\n"
         "  --no-http             leave plain HTTP alone\n"
         "  --no-quic-block       let QUIC through\n"
         "  --no-dns              leave DNS alone (default: answer it over DNS-over-HTTPS)\n"
-        "  --dns-profile NAME    DoH profile: standard, adblock, cloudflare, google, quad9\n"
+        "  --dns-profile NAME    DoH profile: cloudflare (default), standard, adblock, google, quad9\n"
         "  --exclude-file PATH   skip DPI desync for domains listed in PATH\n"
         "  --include-file PATH   apply DPI desync only to domains listed in PATH\n"
         "  --log-file PATH       write lifecycle and error events to PATH (max 32 KB)\n"
@@ -136,6 +138,7 @@ static int parse_args(int argc, char **argv, int *selftest)
         else if (!strcmp(a, "--fake-badseq"))   g_opts.fake_badseq = 1;
         else if (!strcmp(a, "--fake-ttl") && parse_int(next, 1, 64, &g_opts.fake_ttl)) i++;
         else if (!strcmp(a, "--fake-repeat") && parse_int(next, 1, 5, &g_opts.fake_repeat)) i++;
+        else if (!strcmp(a, "--no-tls"))        g_opts.tls = 0;
         else if (!strcmp(a, "--no-http"))       g_opts.http = 0;
         else if (!strcmp(a, "--no-quic-block")) g_opts.block_quic = 0;
         else if (!strcmp(a, "--no-dns"))        g_opts.dns = 0;

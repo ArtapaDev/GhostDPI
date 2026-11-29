@@ -35,7 +35,7 @@ $ErrorActionPreference = 'Stop'
 # ---------------------------------------------------------------- settings
 
 $AppName     = 'GhostDPI'
-$AppVersion  = '1.2.0'
+$AppVersion  = '1.3.0'
 $Owner       = 'Artapa'
 $ServiceName = 'GhostDPI'
 $EngineExe   = 'ghostdpi-engine.exe'
@@ -56,13 +56,14 @@ $UpdateRepo = 'ArtapaDev/GhostDPI'
 # SHA-256 of the files in bin/, written by scripts/build.ps1. A file that does not match is never run.
 # BEGIN ENGINE HASHES
 $EngineFiles = [ordered]@{
-    'ghostdpi-engine.exe' = '84216b028ef55b4e879534919d20c2d364a1f5030555d9ef9779417a35e8e5d4'
+    'ghostdpi-engine.exe' = '0478153eb8120fb5506bf8eda0ccdd2f719d53d31d0055b8b7f704979e8928d9'
     'WinDivert.dll'       = '6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e'
     'WinDivert64.sys'     = 'e69b5ba3f0cd6cfb2983e442636e7f0b342b61b15264b0328317d4559c82cf50'
 }
 # END ENGINE HASHES
 
-# Strategies, most likely to work first. Display names live in lang.json (strat_0..strat_6).
+# Strategies, most likely to work first. Display names live in lang.json (strat_0..strat_7).
+# The saved preset is an index into this list, so new entries go at the end.
 $Strategies = @(
     @{ Key = 'strat_0'; Args = '--fake-badsum --fake-badseq --fake-ttl 5' },
     @{ Key = 'strat_1'; Args = '--fake-ttl 5' },
@@ -70,13 +71,18 @@ $Strategies = @(
     @{ Key = 'strat_3'; Args = '--split-sni' },
     @{ Key = 'strat_4'; Args = '--fake-badsum --fake-badseq' },
     @{ Key = 'strat_5'; Args = '' },
-    @{ Key = 'strat_6'; Args = '--split 0 --fake-ttl 3' }
+    @{ Key = 'strat_6'; Args = '--split 0 --fake-ttl 3' },
+    @{ Key = 'strat_7'; Args = '--no-tls --no-http' }
 )
+
+# Leaves HTTPS and HTTP connections untouched (DNS over HTTPS only; the QUIC filter keeps its
+# own setting). Measured first: a connection that blocks nothing should not have them changed.
+$DirectStrategy = 7
 
 # Extra TTL values tried automatically if none of the standard presets pass every probe site.
 $AutoTtlCandidates = @(3, 4, 6, 7, 8)
 
-$DnsProfileKeys = @('standard', 'adblock', 'cloudflare', 'google', 'quad9')
+$DnsProfileKeys = @('cloudflare', 'standard', 'adblock', 'google', 'quad9')
 
 # Hosts commonly blocked by ISPs; measured quietly, never shown by name.
 $DefaultProbeHosts = @(
@@ -205,7 +211,7 @@ function Get-State {
         strategy   = 0
         ttl        = 0
         dns        = $true
-        dnsProfile = 'standard'
+        dnsProfile = 'cloudflare'
         quic       = $true
         listMode   = 'all'
         exclude    = @()
@@ -237,7 +243,12 @@ function Get-State {
 
     $prof = "$($result.dnsProfile)".ToLowerInvariant()
     if ($prof -eq 'adguard') { $prof = 'adblock' }
-    if ($prof -notin $DnsProfileKeys) { $prof = 'standard' }
+    # 'standard' was the default before 1.3.0: states saved by those versions take the new default.
+    $saved = $null
+    if ($prof -eq 'standard' -and [version]::TryParse("$($result.version)", [ref]$saved) -and $saved -lt [version]'1.3.0') {
+        $prof = 'cloudflare'
+    }
+    if ($prof -notin $DnsProfileKeys) { $prof = 'cloudflare' }
     $result.dnsProfile = $prof
 
     $mode = "$($result.listMode)".ToLowerInvariant()
@@ -336,7 +347,7 @@ function Get-EngineArgTokens(
 
     if (-not $State.dns) {
         $tokens.Add('--no-dns')
-    } elseif ($State.dnsProfile -and $State.dnsProfile -ne 'standard') {
+    } elseif ($State.dnsProfile -and $State.dnsProfile -ne 'cloudflare') {
         $tokens.Add('--dns-profile')
         $tokens.Add($State.dnsProfile)
     }
@@ -707,18 +718,22 @@ function Test-StrategyCandidate([string]$Exe, [string]$WorkDir, [string]$EngineA
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     [void](Wait-Until { $proc.HasExited })
     $controlOk = @($results | Where-Object { $ControlHosts -contains $_.Host -and $_.Tls }).Count -gt 0
-    $allOk = $controlOk -and @($results | Where-Object { -not $_.Tls }).Count -eq 0
-    return [pscustomobject]@{ ControlOk = $controlOk; AllOk = $allOk }
+    $passed = @($results | Where-Object { $_.Tls }).Count
+    $allOk = $controlOk -and $passed -eq @($results).Count
+    return [pscustomobject]@{ ControlOk = $controlOk; AllOk = $allOk; Passed = $passed }
 }
 
 function Find-WorkingStrategy($State) {
     $exe = Join-Path $InstallDir $EngineExe
     $probe = @(Get-ProbeHosts $State) + $ControlHosts
     $order = New-Object System.Collections.Generic.List[int]
-    $order.Add([int]$State.strategy)
+    $order.Add($DirectStrategy)
+    if (-not $order.Contains([int]$State.strategy)) { $order.Add([int]$State.strategy) }
     for ($i = 0; $i -lt $Strategies.Count; $i++) { if (-not $order.Contains($i)) { $order.Add($i) } }
+    # Fallback when no candidate opens every site: the one that opened the most (earliest on a tie).
     $safe = -1
     $safeTtl = 0
+    $safePassed = -1
     Initialize-Probe
 
     if (@(Invoke-Probe @('one.one.one.one', 'dns.google') @('1.1.1.1', '8.8.8.8') | Where-Object { $_.Tls }).Count -eq 0) {
@@ -742,7 +757,7 @@ function Find-WorkingStrategy($State) {
         Write-Progress-Line (T 'prog_measuring' @($n, $Strategies.Count))
         $engineArgs = Get-EngineArgs $i $probeState -TtlOverride 0 -DataDir $InstallDir
         $res = Test-StrategyCandidate $exe $InstallDir $engineArgs $probe
-        if ($res.ControlOk -and $safe -lt 0) { $safe = $i; $safeTtl = 0 }
+        if ($res.ControlOk -and $res.Passed -gt $safePassed) { $safe = $i; $safeTtl = 0; $safePassed = $res.Passed }
         if ($res.AllOk) {
             Clear-Progress-Line
             Write-Ok (T 'ok_found_strat' @((Get-StrategyName $i)))
@@ -756,7 +771,7 @@ function Find-WorkingStrategy($State) {
         Write-Progress-Line (T 'prog_ttl' @($t, $tIdx, $AutoTtlCandidates.Count))
         $engineArgs = Get-EngineArgs 0 $probeState -TtlOverride $t -DataDir $InstallDir
         $res = Test-StrategyCandidate $exe $InstallDir $engineArgs $probe
-        if ($res.ControlOk -and $safe -lt 0) { $safe = 0; $safeTtl = $t }
+        if ($res.ControlOk -and $res.Passed -gt $safePassed) { $safe = 0; $safeTtl = $t; $safePassed = $res.Passed }
         if ($res.AllOk) {
             Clear-Progress-Line
             Write-Ok (T 'ok_found_ttl' @((Get-StrategyName 0), $t))
@@ -786,6 +801,7 @@ function Invoke-Install {
         if ($found.Index -ge 0) {
             $chosen = $found.Index
             $chosenTtl = $found.Ttl
+            if ($chosen -eq $DirectStrategy) { Write-Info (T 'inst_info_direct') }
         } elseif ($found.Safe -ge 0) {
             $chosen = $found.Safe
             $chosenTtl = $found.SafeTtl
