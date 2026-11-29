@@ -35,7 +35,7 @@ $ErrorActionPreference = 'Stop'
 # ---------------------------------------------------------------- settings
 
 $AppName     = 'GhostDPI'
-$AppVersion  = '1.3.0'
+$AppVersion  = '1.4.0'
 $Owner       = 'Artapa'
 $ServiceName = 'GhostDPI'
 $EngineExe   = 'ghostdpi-engine.exe'
@@ -56,7 +56,7 @@ $UpdateRepo = 'ArtapaDev/GhostDPI'
 # SHA-256 of the files in bin/, written by scripts/build.ps1. A file that does not match is never run.
 # BEGIN ENGINE HASHES
 $EngineFiles = [ordered]@{
-    'ghostdpi-engine.exe' = '0478153eb8120fb5506bf8eda0ccdd2f719d53d31d0055b8b7f704979e8928d9'
+    'ghostdpi-engine.exe' = '82a74af480449974d02173dde72fa71590a1e3bd8ed45c52ab339cd408a95365'
     'WinDivert.dll'       = '6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e'
     'WinDivert64.sys'     = 'e69b5ba3f0cd6cfb2983e442636e7f0b342b61b15264b0328317d4559c82cf50'
 }

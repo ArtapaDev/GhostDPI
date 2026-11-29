@@ -41,8 +41,9 @@ static void test_tls(void)
     check(!tls_find_sni(hello, len, &off, &n), "non-ClientHello rejected");
 }
 
-/* A minimal IPv4/TCP packet carrying `payload`, with valid checksums. */
-static UINT make_tcp_packet(UINT8 *buf, const UINT8 *payload, UINT plen)
+/* An IPv4/TCP packet between 192.168.1.1:50000 and 8.8.8.8:443 with valid checksums: a SYN-ACK
+ * from the server arriving with `ttl`, or data to the server sent with `ttl`. */
+static UINT make_tcp(UINT8 *buf, UINT32 seq, const UINT8 *payload, UINT plen, int synack, UINT8 ttl)
 {
     PWINDIVERT_IPHDR ip = (PWINDIVERT_IPHDR)buf;
     PWINDIVERT_TCPHDR tcp = (PWINDIVERT_TCPHDR)(buf + 20);
@@ -50,15 +51,123 @@ static UINT make_tcp_packet(UINT8 *buf, const UINT8 *payload, UINT plen)
 
     memset(buf, 0, 40);
     ip->Version = 4; ip->HdrLength = 5; ip->Length = bswap16((UINT16)total);
-    ip->TTL = 128; ip->Protocol = 6;
-    ip->SrcAddr = 0x0101A8C0u;                 /* 192.168.1.1 */
-    ip->DstAddr = 0x08080808u;
-    tcp->SrcPort = bswap16(50000); tcp->DstPort = bswap16(443);
-    tcp->SeqNum = bswap32(1000); tcp->AckNum = bswap32(2000);
-    tcp->HdrLength = 5; tcp->Ack = 1; tcp->Psh = 1; tcp->Window = bswap16(64240);
-    memcpy(buf + 40, payload, plen);
+    ip->TTL = ttl; ip->Protocol = 6;
+    ip->SrcAddr = synack ? 0x08080808u : 0x0101A8C0u;     /* 192.168.1.1 <-> 8.8.8.8 */
+    ip->DstAddr = synack ? 0x0101A8C0u : 0x08080808u;
+    tcp->SrcPort = bswap16(synack ? 443 : 50000); tcp->DstPort = bswap16(synack ? 50000 : 443);
+    tcp->SeqNum = bswap32(seq); tcp->AckNum = bswap32(2000);
+    tcp->HdrLength = 5; tcp->Ack = 1; tcp->Syn = synack ? 1 : 0; tcp->Psh = synack ? 0 : 1;
+    tcp->Window = bswap16(64240);
+    if (plen) memcpy(buf + 40, payload, plen);
     WinDivertHelperCalcChecksums(buf, total, NULL, 0);
     return total;
+}
+
+static UINT make_tcp_packet(UINT8 *buf, const UINT8 *payload, UINT plen)
+{
+    return make_tcp(buf, 1000, payload, plen, 0, 128);
+}
+
+static WINDIVERT_ADDRESS net_addr(int outbound)
+{
+    WINDIVERT_ADDRESS a;
+    memset(&a, 0, sizeof a);
+    a.Layer = WINDIVERT_LAYER_NETWORK;
+    a.Outbound = outbound ? 1 : 0;
+    return a;
+}
+
+/* A ClientHello of `size` bytes whose server name is the last extension, like the 1.7-1.8 KB
+ * hellos Chromium sends (post-quantum key share, shuffled extensions). */
+static UINT make_late_hello(UINT8 *b, UINT size, const char *sni)
+{
+    UINT n = (UINT)strlen(sni), pad = size - 97 - n, i;
+
+    memset(b, 0, size);
+    b[0] = 0x16; b[1] = 3; b[2] = 1; b[3] = (UINT8)((size - 5) >> 8); b[4] = (UINT8)(size - 5);
+    b[5] = 1; b[7] = (UINT8)((size - 9) >> 8); b[8] = (UINT8)(size - 9);
+    b[9] = 3; b[10] = 3;                       /* TLS 1.2 legacy version; random left zero */
+    b[43] = 32;                                /* session id */
+    b[77] = 2; b[78] = 0x13; b[79] = 0x01;     /* one cipher suite */
+    b[80] = 1;                                 /* null compression */
+    b[82] = (UINT8)((size - 84) >> 8); b[83] = (UINT8)(size - 84);
+    b[85] = 21; b[86] = (UINT8)(pad >> 8); b[87] = (UINT8)pad;     /* padding extension */
+    i = 88 + pad;
+    b[i + 2] = (UINT8)((n + 5) >> 8); b[i + 3] = (UINT8)(n + 5);   /* server_name extension */
+    b[i + 4] = (UINT8)((n + 3) >> 8); b[i + 5] = (UINT8)(n + 3);
+    b[i + 7] = (UINT8)(n >> 8); b[i + 8] = (UINT8)n;
+    memcpy(b + i + 9, sni, n);
+    return size;
+}
+
+/* What the engine sent, in order. */
+static struct { UINT8 pkt[1600]; UINT len; } g_sent[32];
+static UINT g_nsent;
+
+static void record(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr)
+{
+    (void)addr;
+    if (g_nsent < 32 && len <= sizeof g_sent[0].pkt) {
+        memcpy(g_sent[g_nsent].pkt, pkt, len);
+        g_sent[g_nsent].len = len;
+    }
+    g_nsent++;                                 /* counted even when not kept, so checks see it */
+}
+
+static int sent_same(UINT i, const UINT8 *pkt, UINT len)
+{
+    return i < g_nsent && i < 32 && g_sent[i].len == len && memcmp(g_sent[i].pkt, pkt, len) == 0;
+}
+
+static int sent_ttl(UINT i) { return i < g_nsent && i < 32 ? g_sent[i].pkt[8] : -1; }
+
+static int contains(const UINT8 *hay, UINT n, const char *needle)
+{
+    UINT k = (UINT)strlen(needle), i;
+    for (i = 0; i + k <= n; i++)
+        if (memcmp(hay + i, needle, k) == 0) return 1;
+    return 0;
+}
+
+static int tcp_checksum_valid(const UINT8 *pkt, UINT len);
+
+/* The real packets sent (valid checksum, original TTL, sequence inside the data) rebuild `data`
+ * exactly, and none carries `name` whole. Decoys fail one of the first three tests. */
+static int sent_rebuilds(const UINT8 *data, UINT dlen, UINT32 seq0, const char *name)
+{
+    static UINT8 got[4096];
+    UINT i, k;
+
+    memset(got, 0, dlen);
+    for (i = 0; i < g_nsent && i < 32; i++) {
+        const UINT8 *p = g_sent[i].pkt;
+        UINT plen = g_sent[i].len - 40;
+        UINT32 off = bswap32(((PWINDIVERT_TCPHDR)(p + 20))->SeqNum) - seq0;
+        if (!tcp_checksum_valid(p, g_sent[i].len) || p[8] != 128 || off >= dlen || plen > dlen - off)
+            continue;
+        if ((name && contains(p + 40, plen, name)) || memcmp(p + 40, data + off, plen) != 0)
+            return 0;
+        memset(got + off, 1, plen);
+    }
+    for (k = 0; k < dlen; k++)
+        if (!got[k]) return 0;
+    return 1;
+}
+
+static int sent_decoy(void)
+{
+    UINT i;
+    for (i = 0; i < g_nsent && i < 32; i++)
+        if (!tcp_checksum_valid(g_sent[i].pkt, g_sent[i].len)) return 1;
+    return 0;
+}
+
+/* The engine's defaults with no decoys. */
+static void plain_opts(void)
+{
+    g_opts.split_pos = 2; g_opts.split_sni = 0; g_opts.reverse = 1;
+    g_opts.fake_badsum = g_opts.fake_badseq = 0; g_opts.fake_ttl = 0; g_opts.fake_repeat = 1;
+    g_opts.tls = 1; g_opts.http = 1;
 }
 
 static void test_segments(void)
@@ -143,6 +252,147 @@ static void test_filter(void)
     check(WinDivertHelperCompileFilter(engine_filter(), WINDIVERT_LAYER_NETWORK, NULL, 0, NULL, NULL),
           "a filter with nothing to capture still compiles");
     g_opts.tls = tls; g_opts.http = http; g_opts.dns = dns;
+}
+
+static int filter_takes(const UINT8 *pkt, UINT len, int outbound)
+{
+    WINDIVERT_ADDRESS a = net_addr(outbound);
+    return WinDivertHelperEvalFilter(engine_filter(), pkt, len, &a);
+}
+
+static void test_filter_match(void)
+{
+    static UINT8 hello[600], data[1300], start[700], rest[400], record_start[400], full[1400], syn[60];
+    ghost_opts saved = g_opts;
+    UINT hl = (UINT)tls_build_hello(hello, sizeof hello, "example.org");
+    UINT ls = make_tcp(start, 1000, hello, hl, 0, 128), lr, la, lf, lsyn;
+    int base, name, hops;
+
+    memset(data, 'A', sizeof data);                        /* the middle of a ClientHello */
+    lr = make_tcp(rest, 3000, data, 300, 0, 128);
+    lf = make_tcp(full, 3000, data, 1300, 0, 128);         /* a full segment of an upload */
+    data[0] = 0x17; data[1] = 3; data[2] = 3;              /* a TLS record of application data */
+    la = make_tcp(record_start, 3000, data, 300, 0, 128);
+    lsyn = make_tcp(syn, 7000, NULL, 0, 1, 120);
+
+    plain_opts();
+    base = filter_takes(start, ls, 1) && !filter_takes(rest, lr, 1) && !filter_takes(syn, lsyn, 0);
+    g_opts.split_sni = 1;
+    name = filter_takes(rest, lr, 1) && !filter_takes(record_start, la, 1) && !filter_takes(full, lf, 1);
+    g_opts.split_sni = 0;
+    hostlist_add(&g_include, "example.org");
+    name = name && filter_takes(rest, lr, 1);
+    hostlist_free(&g_include);
+    hostlist_init(&g_include);
+    g_opts.fake_ttl = 5;
+    hops = filter_takes(syn, lsyn, 0) && !filter_takes(rest, lr, 1);
+    g_opts = saved;
+    check(base, "by default only the start of a request is captured");
+    check(name, "split-sni and site lists also capture the rest of a ClientHello");
+    check(hops, "decoys with a TTL also capture the server's SYN-ACK");
+}
+
+/* The driver refuses a filter it cannot compile, and the engine would not start. */
+static void test_filter_combinations(void)
+{
+    ghost_opts saved = g_opts;
+    int bad = 0, m;
+    for (m = 0; m < 64; m++) {
+        g_opts.tls = m & 1; g_opts.http = (m >> 1) & 1; g_opts.dns = (m >> 2) & 1;
+        g_opts.split_sni = (m >> 3) & 1; g_opts.fake_ttl = (m >> 4) & 1 ? 5 : 0;
+        if ((m >> 5) & 1) hostlist_add(&g_exclude, "example.org");
+        if (!WinDivertHelperCompileFilter(engine_filter(), WINDIVERT_LAYER_NETWORK, NULL, 0, NULL, NULL))
+            bad++;
+        hostlist_free(&g_exclude);
+        hostlist_init(&g_exclude);
+    }
+    g_opts = saved;
+    check(bad == 0, "the packet filter compiles with every combination of options");
+}
+
+static void test_late_name(void)
+{
+    static UINT8 hello[1800], p1[1500], p2[500], syn[60];
+    ghost_opts saved = g_opts;
+    WINDIVERT_ADDRESS out = net_addr(1), in = net_addr(0);
+    UINT l1, l2, lsyn;
+    int held, ok;
+
+    make_late_hello(hello, sizeof hello, "late.example.org");     /* the name ends the hello */
+    l1 = make_tcp(p1, 1000, hello, 1400, 0, 128);
+    l2 = make_tcp(p2, 2400, hello + 1400, 400, 0, 128);
+    lsyn = make_tcp(syn, 7000, NULL, 0, 1, 120);
+
+    plain_opts();
+    g_opts.split_sni = 1;
+    engine_reset(); g_nsent = 0;
+    engine_handle_tcp(p1, l1, &out, record);
+    engine_handle_tcp(p2, l2, &out, record);
+    check(sent_rebuilds(hello, sizeof hello, 1000, "late.example.org"),
+          "a server name in the second segment is split inside the name");
+
+    plain_opts();
+    g_opts.fake_badsum = 1;
+    hostlist_add(&g_include, "example.org");
+    engine_reset(); g_nsent = 0;
+    engine_handle_tcp(p1, l1, &out, record);
+    held = g_nsent == 0;                       /* kept back until the name is known */
+    engine_handle_tcp(p2, l2, &out, record);
+    check(held && sent_decoy() && sent_rebuilds(hello, sizeof hello, 1000, NULL),
+          "an included name in the second segment still gets its decoys");
+
+    engine_reset(); g_nsent = 0;               /* the rest never comes: released after 250 ms */
+    engine_handle_tcp(p1, l1, &out, record);
+    Sleep(300);
+    engine_handle_tcp(syn, lsyn, &in, record);
+    check(g_nsent == 2 && sent_same(0, p1, l1) && sent_same(1, syn, lsyn),
+          "a first segment kept back is released when the rest never comes");
+    hostlist_free(&g_include);
+    hostlist_init(&g_include);
+
+    hostlist_add(&g_exclude, "example.org");
+    engine_reset(); g_nsent = 0;
+    engine_handle_tcp(p1, l1, &out, record);
+    engine_handle_tcp(p2, l2, &out, record);
+    ok = g_nsent == 2 && sent_same(0, p1, l1) && sent_same(1, p2, l2);
+    check(ok, "an excluded name in the second segment leaves both segments untouched");
+    hostlist_free(&g_exclude);
+    hostlist_init(&g_exclude);
+    g_opts = saved;
+}
+
+static void test_decoy_ttl(void)
+{
+    static UINT8 hello[600], p[700], syn[60];
+    ghost_opts saved = g_opts;
+    WINDIVERT_ADDRESS out = net_addr(1), in = net_addr(0);
+    UINT hl = (UINT)tls_build_hello(hello, sizeof hello, "example.org");
+    UINT l = make_tcp(p, 1000, hello, hl, 0, 128), lsyn;
+
+    check(decoy_ttl(5, 12) == 5 && decoy_ttl(30, 12) == 9 && decoy_ttl(8, 4) == 3 &&
+          decoy_ttl(5, 1) == -1 && decoy_ttl(5, -1) == 5 && decoy_ttl(0, 4) == 0,
+          "decoy TTL stays below the distance to the server");
+
+    plain_opts();
+    g_opts.fake_ttl = 8;                       /* decoys kept from the server by their TTL alone */
+    engine_reset(); g_nsent = 0;
+    lsyn = make_tcp(syn, 7000, NULL, 0, 1, 124);           /* the server is 4 routers away */
+    engine_handle_tcp(syn, lsyn, &in, record);
+    engine_handle_tcp(p, l, &out, record);
+    check(g_nsent == 4 && sent_same(0, syn, lsyn) && sent_ttl(1) == 3 &&
+          sent_rebuilds(hello, hl, 1000, NULL),
+          "a server 4 routers away gets decoys that expire on router 3");
+
+    engine_reset(); g_nsent = 0;
+    lsyn = make_tcp(syn, 7000, NULL, 0, 1, 127);           /* one router: no room for a decoy */
+    engine_handle_tcp(syn, lsyn, &in, record);
+    engine_handle_tcp(p, l, &out, record);
+    check(g_nsent == 3 && sent_rebuilds(hello, hl, 1000, NULL), "a server one router away gets no decoy");
+
+    engine_reset(); g_nsent = 0;               /* distance unknown: the configured TTL */
+    engine_handle_tcp(p, l, &out, record);
+    check(g_nsent == 3 && sent_ttl(0) == 8, "an unknown distance keeps the configured decoy TTL");
+    g_opts = saved;
 }
 
 static void test_hostlist(void)
@@ -346,6 +596,10 @@ int selftest_run(int with_network)
     test_segments();
     test_checksum();
     test_filter();
+    test_filter_match();
+    test_filter_combinations();
+    test_late_name();
+    test_decoy_ttl();
     test_hostlist();
     test_dns_offline();
     test_dns_default();

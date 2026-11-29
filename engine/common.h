@@ -9,8 +9,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "windivert.h"
+#include "hostlist.h"
 
-#define GHOSTDPI_VERSION "1.3.0"
+#define GHOSTDPI_VERSION "1.4.0"
 #define GHOSTDPI_SERVICE L"GhostDPI"
 
 /* Byte order helpers (network <-> host); avoids pulling in Winsock. */
@@ -43,11 +44,20 @@ void log_event(const char *fmt, ...);
 int  log_write_file(const char *path, const char *line);
 
 /* engine.c */
+extern hostlist g_exclude;     /* domains left alone */
+extern hostlist g_include;     /* when not empty, the only domains changed */
+
+/* Where the engine's packets go: WinDivertSend in the service, a recorder in the self-test. */
+typedef void (*emit_fn)(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr);
+
 int  engine_run(void);
 void engine_stop(void);
+void engine_reset(void);       /* new decoy, nothing learned or pending */
+void engine_handle_tcp(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr, emit_fn emit);
 const char *engine_filter(void);
 const char *engine_quic_filter(void);
 UINT build_segment(UINT8 *out, UINT cap, const UINT8 *pkt, UINT hdr_len, UINT tcp_off,
                    const UINT8 *payload, UINT plen, UINT32 seq_off,
                    int ttl, int badseq);
 void break_checksum(PWINDIVERT_TCPHDR tcp);
+int  decoy_ttl(int configured, int hops);

@@ -59,8 +59,17 @@ launching any application.
   Install / Repair again if sites get blocked later.
 - **DPI blocks:** the engine splits the first packet of each TLS/HTTP connection after
   randomized decoy packets that the destination server discards, preventing inline filters from
-  reading the target hostname. Subsequent packets never leave the kernel. You can exclude
-  specific domains (banking, anti-cheat) or limit DPI bypass to a selected domain list.
+  reading the target hostname. You can exclude specific domains (banking, anti-cheat) or limit
+  DPI bypass to a selected domain list.
+- **Long ClientHellos:** current browsers send a ClientHello larger than one packet, and Chrome
+  and Brave often put the hostname in the second packet. With the split-SNI presets or a site
+  list, the engine also reads that second packet: it cuts the hostname in two there and applies
+  the site list to it. In those modes the engine also sees short packets to port 443 that do not
+  start a TLS record and sends them on unchanged unless they carry the rest of a ClientHello;
+  other traffic stays in the kernel.
+- **Decoys stay short of the server:** when a preset gives decoys a short TTL, the engine reads
+  the server's distance from the TTL of its SYN-ACK and makes the decoys expire a few routers
+  before the server. A server one router away gets no decoy.
 - **DNS blocks:** public lookups are answered over encrypted DNS-over-HTTPS by IP (`cloudflare`
   by default: 1.1.1.1 / 1.0.0.1; `standard`: Cloudflare/Google/Quad9; `adblock`: AdGuard DNS;
   or Google, Quad9). Local/LAN names and Tailscale MagicDNS stay on the local resolver, and
@@ -91,6 +100,6 @@ GhostDPI/
 ## Building and packaging
 Install Visual Studio C++ Build Tools (x64), then run:
 - `scripts\build.ps1` — compiles `bin\ghostdpi-engine.exe` (`/W4 /sdl /guard:cf`), runs its
-  29-check self-test and updates the SHA-256 fingerprints in `app\panel.ps1`.
+  41-check self-test and updates the SHA-256 fingerprints in `app\panel.ps1`.
 - `scripts\package.ps1` — verifies all hashes and encoding, then creates a clean, shareable
   `dist\GhostDPI-<version>-win64.zip` archive and `.sha256` file.
