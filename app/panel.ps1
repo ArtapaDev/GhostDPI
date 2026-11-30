@@ -1006,6 +1006,17 @@ function Write-DiagSystem($State) {
     } catch { }
     $trace = @(& $Curl -s -m 6 'https://1.1.1.1/cdn-cgi/trace' 2>$null)
     Write-DiagLog ("Cloudflare 1.1.1.1 answers from: " + (@($trace | Where-Object { $_ -match '^(colo|loc|tls|http)=' }) -join ' '))
+    # A hosts file line or Windows' own encrypted DNS answers a name before the engine sees it.
+    try {
+        $hostsFile = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+        $entries = @(Get-Content -LiteralPath $hostsFile -ErrorAction Stop | Where-Object { $_ -match '^\s*[^#\s]' })
+        $mine = @($entries | Where-Object { $line = $_; @($DiagHosts | Where-Object { $line -match [regex]::Escape($_) }).Count -gt 0 })
+        Write-DiagLog ("hosts file: {0} entries; for the traced names: [{1}]" -f $entries.Count, (($mine | ForEach-Object { $_.Trim() }) -join ' ; '))
+    } catch { Write-DiagLog "hosts file: unreadable ($($_.Exception.Message))" }
+    try {
+        $dohServers = @(Get-DnsClientDohServerAddress -ErrorAction Stop | ForEach-Object { "$($_.ServerAddress) auto $($_.AutoUpgrade)" })
+        Write-DiagLog "Windows DNS over HTTPS servers: [$($dohServers -join ', ')]"
+    } catch { Write-DiagLog 'Windows DNS over HTTPS: not available on this Windows' }
     $proxy = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
     $others = @(Get-Process -Name $OtherDpiTools -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
     $vpn = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
@@ -1023,9 +1034,11 @@ function Invoke-DiagnosticExtras($State) {
     $ips = New-Object System.Collections.Generic.List[string]
     for ($i = 0; $i -lt 4; $i++) {
         Clear-DnsClientCache -ErrorAction SilentlyContinue
-        foreach ($a in @(Resolve-System $cdn) + @((Resolve-Doh $cdn).Ips)) { if ($a -and -not $ips.Contains($a)) { $ips.Add($a) } }
+        $sys = @(Resolve-System $cdn)
+        $doh = @((Resolve-Doh $cdn).Ips)
+        Write-DiagLog ("{0}: Windows' resolver [{1}], DNS over HTTPS asked directly [{2}]" -f $cdn, ($sys -join ', '), ($doh -join ', '))
+        foreach ($a in $sys + $doh) { if ($a -and -not $ips.Contains($a)) { $ips.Add($a) } }
     }
-    Write-DiagLog "$cdn resolves to: $($ips -join ', ')"
     foreach ($a in @('23.220.72.157', '18.64.211.88', '65.9.9.54', '213.243.23.40')) { if (-not $ips.Contains($a)) { $ips.Add($a) } }
     $list = @($ips | Select-Object -First 10)
     $names = @($list | ForEach-Object { $cdn })
