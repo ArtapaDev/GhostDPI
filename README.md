@@ -16,7 +16,8 @@ and ping stay unchanged. It uses about 9–10 MB of memory and almost no CPU.
 ## Quick start (what to click)
 
 ### Setup program (recommended)
-1. Download `GhostDPI-Setup-<version>.exe` from the Releases page and run it.
+1. Download `GhostDPI-Setup-<version>.exe` from the
+   [latest release](https://github.com/ArtapaDev/GhostDPI/releases/latest) and run it.
 2. Optionally tick **Create a desktop shortcut**, then finish the wizard. GhostDPI goes to
    `C:\Program Files\GhostDPI`, with shortcuts in the Start menu and an entry in Windows'
    installed apps.
@@ -58,12 +59,12 @@ The control panel, manual runner and system tray default to **English**, automat
 | Key | Item | What it does |
 |---|---|---|
 | 1 | Install / Repair | First checks whether anything is blocked: if not, picks **Direct (DNS only)** and leaves your HTTPS connections untouched; otherwise measures which preset works (including automatic TTL tuning if needed). Then installs the Windows service. |
-| 2 | Manual run | Opens a separate console window without installing; closing that window stops GhostDPI. |
+| 2 | Manual Run | Opens a separate console window without installing; closing that window stops GhostDPI. |
 | 3 | Diagnostics | Checks ping, packet loss, IPv6, DNS, HTTPS, blocked sites, clock, proxy, VPN, other DPI tools and GhostDPI; copies an anonymized report to the clipboard. |
-| 4 | Site test | Tests whether a domain opens and diagnoses DNS blocks, DPI blocks, certificate interception, or IP blocks. |
+| 4 | Site Test | Tests whether a domain opens and diagnoses DNS blocks, DPI blocks, certificate interception, or IP blocks. |
 | 5 | Stop / Start | Temporarily stops or starts the installed Windows service. |
 | 6 | Advanced | DNS protection, DNS profile (Cloudflare by default, Standard, Ad-blocking via AdGuard, Google, Quad9), QUIC filter, preset selection, site exclude/include lists, language, system tray, shortcuts and service log. |
-| 7 | Check updates | Checks GitHub for a newer GhostDPI release and, on an installed copy, offers to download and install it with your settings kept. |
+| 7 | Check Updates | Checks GitHub for a newer GhostDPI release and, on an installed copy, offers to download and install it with your settings kept. |
 | 8 | Uninstall | Removes the Windows service, Program Files copy and shortcuts completely (through Windows' uninstaller when the setup program installed GhostDPI). |
 
 All probes open a verified TLS handshake and close immediately without requesting a page or
@@ -115,17 +116,17 @@ asks you to continue:
 ## Privacy
 GhostDPI collects nothing about you: no statistics, no tracking, no account. It connects to:
 - your DNS provider, for DNS lookups while DNS protection is on;
-- test targets during Install, Diagnostics and Site test (a few well-known sites, `1.1.1.1`,
+- test targets during Install, Diagnostics and Site Test (a few well-known sites, `1.1.1.1`,
   `8.8.8.8` and any site you test), for a ping or a TLS handshake that closes at once;
-- GitHub, only when you press **[7] Check updates**.
+- GitHub, only when you press **[7] Check Updates**.
 
 ## If Windows or your antivirus warns you
 GhostDPI's files are not code-signed yet. Windows SmartScreen may say "Windows protected your PC",
 an antivirus program can flag a new release by mistake, and on Windows 11 Smart App Control may
 block the unsigned files.
 - Download GhostDPI only from this repository's Releases page.
-- Compare the zip's SHA-256 with the `.sha256` file next to it, in PowerShell:
-  `Get-FileHash .\GhostDPI-<version>-win64.zip`
+- Compare the SHA-256 of the file you downloaded with the `.sha256` file next to it on the
+  Releases page, in PowerShell: `Get-FileHash .\GhostDPI-Setup-<version>.exe` (or the zip).
 - Do not turn off Microsoft Defender or Smart App Control for GhostDPI, and do not add exclusions.
   Report a wrong detection at https://www.microsoft.com/wdsi/filesubmission and open an issue here.
 
@@ -136,9 +137,10 @@ GhostDPI/
 ├── GhostDPI.cmd           # Control panel launcher
 ├── GhostDPI-Manual.cmd    # No-install manual window launcher
 ├── GhostDPI-Tray.cmd      # Optional system tray launcher
-├── app/                   # Control panel, tray script and language dictionary
+├── app/                   # Control panel, tray script, language dictionary and icon
 ├── bin/                   # Compiled engine and signed WinDivert packet driver
 ├── licenses/              # Third-party license (WinDivert LGPL-3.0)
+├── assets/                # Logo source and setup program pictures (developers)
 ├── engine/                # C engine source code (developers)
 ├── scripts/               # Build and release packaging scripts (developers)
 └── vendor/                # WinDivert SDK headers (developers)
@@ -151,3 +153,5 @@ Install Visual Studio C++ Build Tools (x64) and Inno Setup 7, then run:
 - `scripts\package.ps1` — verifies all hashes and encoding, then creates a clean, shareable
   `dist\GhostDPI-<version>-win64.zip` archive, the `dist\GhostDPI-Setup-<version>.exe` setup
   program (`scripts\setup.iss`) and a `.sha256` file for each.
+- `scripts\make-logo.ps1` — draws `app\ghostdpi.ico` and the pictures in `assets\` from the
+  logo; run it only after changing the logo.
