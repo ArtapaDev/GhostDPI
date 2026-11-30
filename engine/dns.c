@@ -9,6 +9,8 @@
  *
  * Copyright (c) 2026 Artapa.
  */
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 #include "dns.h"          /* brings in windows.h, which winhttp.h needs first */
 #include <winhttp.h>
@@ -242,6 +244,101 @@ int dns_question_name(const UINT8 *m, size_t len, char *name, size_t cap)
     return 1;
 }
 
+/* ---- the diagnostic trace (1.5.3): DNS answers as text ---- */
+
+static int skip_name(const UINT8 *m, size_t len, size_t *pos)
+{
+    size_t p = *pos;
+    while (p < len) {
+        UINT8 l = m[p];
+        if (l == 0) { *pos = p + 1; return 1; }
+        if ((l & 0xC0) == 0xC0) { if (p + 2 > len) return 0; *pos = p + 2; return 1; }
+        if (l & 0xC0) return 0;
+        p += 1 + (size_t)l;
+    }
+    return 0;
+}
+
+/* A name anywhere in a message, following compression pointers. */
+static int read_name(const UINT8 *m, size_t len, size_t pos, char *out, size_t cap)
+{
+    size_t o = 0;
+    int jumps = 0;
+    while (cap && pos < len) {
+        UINT8 l = m[pos];
+        if (l == 0) { out[o] = 0; return 1; }
+        if ((l & 0xC0) == 0xC0) {
+            if (pos + 1 >= len || ++jumps > 16) return 0;
+            pos = ((size_t)(l & 0x3F) << 8) | m[pos + 1];
+            continue;
+        }
+        if ((l & 0xC0) || pos + 1 + l > len || o + l + 2 > cap) return 0;
+        if (o) out[o++] = '.';
+        memcpy(out + o, m + pos + 1, l);
+        o += l;
+        pos += 1 + (size_t)l;
+    }
+    return 0;
+}
+
+static size_t text_add(char *out, size_t cap, size_t o, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+    if (o + 1 >= cap) return o;
+    va_start(ap, fmt);
+    n = vsnprintf(out + o, cap - o, fmt, ap);
+    va_end(ap);
+    if (n < 0) return o;
+    return o + (size_t)n < cap ? o + (size_t)n : cap - 1;
+}
+
+/* The question type of a query (1 A, 28 AAAA, 65 HTTPS...), 0 if unreadable. */
+int dns_question_type(const UINT8 *m, size_t len)
+{
+    size_t pos = 12;
+    if (len < 12 || !skip_name(m, len, &pos) || pos + 2 > len) return 0;
+    return m[pos] << 8 | m[pos + 1];
+}
+
+/* The answers of a reply as text: CNAME targets and addresses ("cname trak.rbxcdn.com,
+ * 2.16.168.212"), "rcode N" for an error, "no answer" when there is none. */
+size_t dns_answer_text(const UINT8 *m, size_t len, char *out, size_t cap)
+{
+    size_t pos = 12, o = 0;
+    UINT qd, an, i;
+    char name[256];
+
+    if (cap == 0) return 0;
+    out[0] = 0;
+    if (len < 12) return text_add(out, cap, 0, "short reply");
+    qd = (UINT)m[4] << 8 | m[5];
+    an = (UINT)m[6] << 8 | m[7];
+    if (m[3] & 0x0F) o = text_add(out, cap, o, "rcode %u", m[3] & 0x0F);
+    for (i = 0; i < qd; i++)
+        if (!skip_name(m, len, &pos) || (pos += 4) > len) return o;
+    for (i = 0; i < an; i++) {
+        UINT type, rdlen;
+        if (!skip_name(m, len, &pos) || pos + 10 > len) break;
+        type = (UINT)m[pos] << 8 | m[pos + 1];
+        rdlen = (UINT)m[pos + 8] << 8 | m[pos + 9];
+        pos += 10;
+        if (pos + rdlen > len) break;
+        if (type == 1 && rdlen == 4)
+            o = text_add(out, cap, o, "%s%u.%u.%u.%u", o ? ", " : "", m[pos], m[pos + 1], m[pos + 2], m[pos + 3]);
+        else if (type == 28 && rdlen == 16)
+            o = text_add(out, cap, o, "%s%x:%x:%x:%x:%x:%x:%x:%x", o ? ", " : "",
+                         m[pos] << 8 | m[pos + 1], m[pos + 2] << 8 | m[pos + 3], m[pos + 4] << 8 | m[pos + 5],
+                         m[pos + 6] << 8 | m[pos + 7], m[pos + 8] << 8 | m[pos + 9], m[pos + 10] << 8 | m[pos + 11],
+                         m[pos + 12] << 8 | m[pos + 13], m[pos + 14] << 8 | m[pos + 15]);
+        else if (type == 5 && read_name(m, len, pos, name, sizeof name))
+            o = text_add(out, cap, o, "%scname %s", o ? ", " : "", name);
+        pos += rdlen;
+    }
+    if (o == 0) o = text_add(out, cap, 0, "no answer");
+    return o;
+}
+
 static int ends_with(const char *s, const char *suffix)
 {
     size_t a = strlen(s), b = strlen(suffix);
@@ -335,9 +432,11 @@ static void CALLBACK dns_worker(PTP_CALLBACK_INSTANCE inst, PVOID ctx)
     PVOID data = NULL;
     UINT dlen = 0, olen;
     size_t alen = 0;
-    char name[256];
+    char name[256], qtype[12], answers[400];
     UINT16 id;
     WINDIVERT_ADDRESS a;
+    int traced, qt;
+    ULONGLONG t0;
 
     (void)inst;
     if (g_stopping)
@@ -354,10 +453,19 @@ static void CALLBACK dns_worker(PTP_CALLBACK_INSTANCE inst, PVOID ctx)
     memcpy(query, data, dlen);
     id = (UINT16)((query[0] << 8) | query[1]);
     query[0] = query[1] = 0;                   /* RFC 8484: id 0 keeps answers cacheable */
+    traced = trace_wants(name, strlen(name));
+    qt = dns_question_type(query, dlen);
+    snprintf(qtype, sizeof qtype, "%s", qt == 1 ? "A" : qt == 28 ? "AAAA" : qt == 65 ? "HTTPS" : "");
+    if (!qtype[0]) snprintf(qtype, sizeof qtype, "type %d", qt);
+    t0 = GetTickCount64();
 
     if (!doh_query(query, dlen, answer, sizeof answer, &alen) || alen > 1400) {
         if (g_opts.verbose && !g_stopping)
             log_msg("dns: %s -> fallback to the original resolver\n", name);
+        if (traced && !g_stopping)
+            trace_msg("dns      %s %s: %s after %llu ms, sent to the original resolver\n", name, qtype,
+                      alen > 1400 ? "answer over 1400 bytes" : "DNS-over-HTTPS did not answer",
+                      GetTickCount64() - t0);
         reinject(j);
         goto done;
     }
@@ -378,6 +486,10 @@ static void CALLBACK dns_worker(PTP_CALLBACK_INSTANCE inst, PVOID ctx)
         WinDivertSend(j->handle, out, olen, NULL, &a);
     if (g_opts.verbose && !g_stopping)
         log_msg("dns: %s answered over HTTPS\n", name);
+    if (traced && !g_stopping) {
+        dns_answer_text(answer, alen, answers, sizeof answers);
+        trace_msg("dns      %s %s -> %s (DNS-over-HTTPS, %llu ms)\n", name, qtype, answers, GetTickCount64() - t0);
+    }
 
 done:
     free(j);

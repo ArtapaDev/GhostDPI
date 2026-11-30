@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
+#include <share.h>
 #include "common.h"
 #include "dns.h"
 
@@ -87,6 +88,40 @@ void log_event(const char *fmt, ...)
         fputs(buf, stderr);
     if (g_opts.log_file)
         log_write_file(g_opts.log_file, buf);
+    trace_msg("%s", buf);
+}
+
+/* The diagnostic trace (1.5.3): the panel writes its own lines into the same file, so the file
+ * is opened for each line and shared. Stops at 16 MB. */
+#define TRACE_MAX_BYTES (16L * 1024 * 1024)
+static SRWLOCK g_trace_lock = SRWLOCK_INIT;
+static long g_trace_bytes;
+
+void trace_msg(const char *fmt, ...)
+{
+    char buf[1024];
+    SYSTEMTIME st;
+    FILE *fp;
+    va_list ap;
+    size_t n;
+
+    if (!g_opts.trace_file)
+        return;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    n = strlen(buf);
+    AcquireSRWLockExclusive(&g_trace_lock);
+    if (g_trace_bytes < TRACE_MAX_BYTES && (fp = _fsopen(g_opts.trace_file, "ab", _SH_DENYNO)) != NULL) {
+        GetLocalTime(&st);
+        g_trace_bytes += fprintf(fp, "%02u:%02u:%02u.%03u engine  %s%s", st.wHour, st.wMinute,
+                                 st.wSecond, st.wMilliseconds, buf,
+                                 n && buf[n - 1] == '\n' ? "" : "\n");
+        if (g_trace_bytes >= TRACE_MAX_BYTES)
+            fputs("engine trace stopped: 16 MB reached\n", fp);
+        fclose(fp);
+    }
+    ReleaseSRWLockExclusive(&g_trace_lock);
 }
 
 static void usage(void)
@@ -111,6 +146,8 @@ static void usage(void)
         "  --include-file PATH   apply DPI desync only to domains listed in PATH\n"
         "  --log-file PATH       write lifecycle and error events to PATH (max 32 KB)\n"
         "  --verbose             print what the engine does\n"
+        "  --trace PATH          diagnostic trace: append what happens to traced names to PATH\n"
+        "  --trace-hosts PATH    the domains the trace follows (default: every name)\n"
         "  --service             run as the GhostDPI Windows service\n"
         "  --self-test           check the engine without capturing packets (no admin needed)\n",
         GHOSTDPI_VERSION);
@@ -148,6 +185,8 @@ static int parse_args(int argc, char **argv, int *selftest)
         else if (!strcmp(a, "--include-file") && next[0]) { g_opts.include_file = next; i++; }
         else if (!strcmp(a, "--log-file") && next[0])     { g_opts.log_file = next; i++; }
         else if (!strcmp(a, "--verbose"))       g_opts.verbose = 1;
+        else if (!strcmp(a, "--trace") && next[0])        { g_opts.trace_file = next; i++; }
+        else if (!strcmp(a, "--trace-hosts") && next[0])  { g_opts.trace_hosts = next; i++; }
         else if (!strcmp(a, "--service"))       g_service_mode = 1;
         else if (!strcmp(a, "--self-test"))     *selftest = 1;
         else if (!strcmp(a, "--self-test-offline")) *selftest = 2;

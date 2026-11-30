@@ -44,7 +44,7 @@ $ErrorActionPreference = 'Stop'
 # ---------------------------------------------------------------- settings
 
 $AppName     = 'GhostDPI'
-$AppVersion  = '1.5.2'
+$AppVersion  = '1.5.3'
 $Owner       = 'Artapa'
 $ServiceName = 'GhostDPI'
 $EngineExe   = 'ghostdpi-engine.exe'
@@ -62,10 +62,22 @@ $ProbeTimeoutMs = 4000
 # GitHub repository ("owner/repo") for manual update checks.
 $UpdateRepo = 'ArtapaDev/GhostDPI'
 
+# Diagnostic build (1.5.3): one log on the desktop with what measuring and the engine see, so the
+# cause of a site that stays shut can be read line by line. The next release removes it.
+$DiagDesktop = [Environment]::GetFolderPath('Desktop')
+if (-not $DiagDesktop) { $DiagDesktop = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:TEMP } }
+$DiagLog = Join-Path $DiagDesktop 'GhostDPI-log.txt'
+# The only names the engine traces into that log; no other site reaches it.
+$DiagHosts = @('roblox.com', 'rbxcdn.com', 'rbxinfra.com', 'rbxgamecdn.com', 'rbxusercontent.com',
+               'discord.com', 'discord.gg', 'discordapp.com', 'discordapp.net', 'discord.media',
+               'www.cloudflare.com', 'www.google.com')
+# One of Roblox's avatar pictures (valid for 30 days from 2026-11-30), fetched whole with curl.
+$DiagImage = 'https://tr.rbxcdn.com/30DAY-AvatarHeadshot-310966282D3529E36976BF6B07B1DC90-Png/48/48/AvatarHeadshot/Png/noFilter'
+
 # SHA-256 of the files in bin/, written by scripts/build.ps1. A file that does not match is never run.
 # BEGIN ENGINE HASHES
 $EngineFiles = [ordered]@{
-    'ghostdpi-engine.exe' = '56e53e50ec182fe070f3d8ee4fb20af07f6460f6c868417641269a54dc532f0e'
+    'ghostdpi-engine.exe' = 'fde7f07e854c3ddb86b4bb290bda50acec4de136e8410f060c5d382294892cdb'
     'WinDivert.dll'       = '6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e'
     'WinDivert64.sys'     = 'e69b5ba3f0cd6cfb2983e442636e7f0b342b61b15264b0328317d4559c82cf50'
 }
@@ -306,6 +318,7 @@ function Get-ExcludeList($State) {
 
 function Sync-HostlistFiles($State, [string]$DataDir) {
     $enc = New-Object Text.UTF8Encoding $false
+    Write-TraceHosts $DataDir
     foreach ($pair in @(
         @{ File = 'exclude.txt'; Items = @(Get-ExcludeList $State) },
         @{ File = 'include.txt'; Items = @($State.include) }
@@ -403,6 +416,11 @@ function Get-EngineArgTokens(
         $tokens.Add($LogFile)
     }
     if ($VerboseMode) { $tokens.Add('--verbose') }
+    # Diagnostic build (1.5.3): the engine traces the listed names into the desktop log.
+    $tokens.Add('--trace')
+    $tokens.Add($DiagLog)
+    $tokens.Add('--trace-hosts')
+    $tokens.Add((Join-Path $dir 'trace-hosts.txt'))
 
     return @($tokens)
 }
@@ -624,17 +642,25 @@ using System.Threading.Tasks;
 public class GhostProbeResult {
     public string Host; public string Ip; public bool Dns; public bool Tcp; public bool Tls;
     public int TcpMs; public int TlsMs; public string Error = "";
+    // Diagnostic build (1.5.3): what the desktop log shows about each probe.
+    public string AllIps = ""; public string Protocol = ""; public string Cipher = "";
+    public string Cert = ""; public string Detail = "";
 }
 
 public static class GhostProbe {
     // Opens a TLS connection to every host at once, completes the handshake and closes it.
     // No request is sent. ips[i] (optional) skips the DNS lookup for hosts[i].
     public static GhostProbeResult[] Run(string[] hosts, string[] ips, int timeoutMs) {
+        return RunWith(hosts, ips, timeoutMs, 0);
+    }
+
+    // protocols: an SslProtocols value; 0 lets Windows choose, 3072 is TLS 1.2, 12288 TLS 1.3.
+    public static GhostProbeResult[] RunWith(string[] hosts, string[] ips, int timeoutMs, int protocols) {
         var tasks = new Task<GhostProbeResult>[hosts.Length];
         for (int i = 0; i < hosts.Length; i++) {
             string h = hosts[i];
             string ip = (ips != null && i < ips.Length) ? ips[i] : null;
-            tasks[i] = Task.Run(() => One(h, ip, timeoutMs));
+            tasks[i] = Task.Run(() => One(h, ip, timeoutMs, (SslProtocols)protocols));
         }
         Task.WaitAll(tasks);
         var results = new GhostProbeResult[tasks.Length];
@@ -642,17 +668,30 @@ public static class GhostProbe {
         return results;
     }
 
-    static GhostProbeResult One(string host, string ipText, int timeoutMs) {
+    static string Describe(Exception e) {
+        var parts = new System.Collections.Generic.List<string>();
+        for (var x = e; x != null; x = x.InnerException) {
+            var ae = x as AggregateException;
+            if (ae != null && ae.InnerExceptions.Count == 1) continue;
+            var se = x as SocketException;
+            parts.Add(x.GetType().Name + (se != null ? " " + se.SocketErrorCode : "") + ": " + x.Message);
+        }
+        return string.Join(" <- ", parts);
+    }
+
+    static GhostProbeResult One(string host, string ipText, int timeoutMs, SslProtocols protocols) {
         var r = new GhostProbeResult { Host = host };
         IPAddress ip = null;
         try {
             if (!string.IsNullOrEmpty(ipText)) ip = IPAddress.Parse(ipText);
             else {
-                foreach (var a in Dns.GetHostAddresses(host))
+                var all = Dns.GetHostAddresses(host);
+                r.AllIps = string.Join(",", Array.ConvertAll(all, a => a.ToString()));
+                foreach (var a in all)
                     if (a.AddressFamily == AddressFamily.InterNetwork) { ip = a; break; }
-                if (ip == null) { var all = Dns.GetHostAddresses(host); if (all.Length > 0) ip = all[0]; }
+                if (ip == null && all.Length > 0) ip = all[0];
             }
-        } catch { }
+        } catch (Exception e) { r.Detail = Describe(e); }
         if (ip == null) { r.Error = "dns"; return r; }
         r.Dns = true; r.Ip = ip.ToString();
 
@@ -661,16 +700,27 @@ public static class GhostProbe {
             try {
                 var connect = client.ConnectAsync(ip, 443);
                 if (!connect.Wait(timeoutMs)) { r.Error = "tcp-timeout"; return r; }
-            } catch { r.Error = "tcp"; return r; }
+            } catch (Exception e) { r.Error = "tcp"; r.Detail = Describe(e); return r; }
             r.Tcp = true; r.TcpMs = (int)sw.ElapsedMilliseconds; sw.Restart();
             SslPolicyErrors certErr = SslPolicyErrors.None;
+            string cert = "";
             try {
-                using (var ssl = new SslStream(client.GetStream(), false, (s, c, ch, e) => { certErr = e; return e == SslPolicyErrors.None; })) {
-                    var hs = ssl.AuthenticateAsClientAsync(host, null, SslProtocols.None, false);
-                    if (!hs.Wait(timeoutMs)) { r.Error = "tls-timeout"; return r; }
+                using (var ssl = new SslStream(client.GetStream(), false, (s, c, ch, e) => {
+                        certErr = e;
+                        if (c != null) cert = c.Subject + " | " + c.Issuer;
+                        return e == SslPolicyErrors.None; })) {
+                    var hs = ssl.AuthenticateAsClientAsync(host, null, protocols, false);
+                    if (!hs.Wait(timeoutMs)) { r.Error = "tls-timeout"; r.TlsMs = (int)sw.ElapsedMilliseconds; r.Cert = cert; return r; }
                     r.Tls = true; r.TlsMs = (int)sw.ElapsedMilliseconds;
+                    r.Protocol = ssl.SslProtocol.ToString();
+                    r.Cipher = ssl.CipherAlgorithm + " " + ssl.CipherStrength + ", " + ssl.KeyExchangeAlgorithm + ", " + ssl.HashAlgorithm;
                 }
-            } catch { r.Error = certErr != SslPolicyErrors.None ? "tls-cert" : "tls-reset"; }
+            } catch (Exception e) {
+                r.Error = certErr != SslPolicyErrors.None ? "tls-cert" : "tls-reset";
+                r.TlsMs = (int)sw.ElapsedMilliseconds;
+                r.Detail = (certErr != SslPolicyErrors.None ? "certificate: " + certErr + "; " : "") + Describe(e);
+            }
+            r.Cert = cert;
         }
         return r;
     }
@@ -757,6 +807,7 @@ function Test-StrategyCandidate([string]$Exe, [string]$WorkDir, [string]$EngineA
     $results = Invoke-Probe $Probe -TimeoutMs 2000
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     [void](Wait-Until { $proc.HasExited })
+    Write-DiagProbes '' $results
     $controlOk = @($results | Where-Object { $ControlHosts -contains $_.Host -and $_.Tls }).Count -gt 0
     $open = @($results | Where-Object { $_.Tls } | ForEach-Object { $_.Host })
     $priority = @($open | Where-Object { $DefaultProbeHosts -contains $_ }).Count
@@ -807,6 +858,8 @@ function Find-WorkingStrategy($State) {
     # Fallback when no candidate opens every site: the best result (Test-BetterResult).
     $best = [pscustomobject]@{ Index = -1; Ttl = 0; Priority = -1; Passed = -1; Failed = @(); Spare = @() }
     $directOpen = @()
+    Write-TraceHosts $InstallDir
+    Write-DiagLog "measuring $($candidates.Count) presets at most against: $($probe -join ', ')"
     Initialize-Probe
 
     if (@(Invoke-Probe @('one.one.one.one', 'dns.google') @('1.1.1.1', '8.8.8.8') | Where-Object { $_.Tls }).Count -eq 0) {
@@ -831,6 +884,8 @@ function Find-WorkingStrategy($State) {
         if ($c.Ttl -eq 0) { Write-Progress-Line (T 'prog_measuring' @($n, $order.Count)) }
         else { Write-Progress-Line (T 'prog_ttl' @($c.Ttl, ($n - $order.Count), ($candidates.Count - $order.Count))) }
         $engineArgs = Get-EngineArgs $c.Index $probeState -TtlOverride $c.Ttl -DataDir $InstallDir
+        Write-DiagLog ("run {0}: {1} | engine {2}" -f $n, (Get-StrategyLabel ([pscustomobject]@{ strategy = $c.Index; ttl = $c.Ttl })),
+                       ($engineArgs -replace '\s+--trace\s.*$', ''))
         $res = Test-StrategyCandidate $exe $InstallDir $engineArgs $probe
         if ($c.Index -eq $DirectStrategy) { $directOpen = $res.Open }
         if (Test-BetterResult $res $best $c.Index $c.Ttl) {
@@ -856,6 +911,8 @@ function Find-WorkingStrategy($State) {
         $dir = Join-Path $env:TEMP 'GhostDPI-measure'
         Sync-HostlistFiles $spareState $dir
         $engineArgs = Get-EngineArgs $best.Index $spareState -TtlOverride $best.Ttl -DataDir $dir
+        Write-DiagLog ("run {0} again with {1} left alone" -f (Get-StrategyLabel ([pscustomobject]@{ strategy = $best.Index; ttl = $best.Ttl })),
+                       ($spare -join ', '))
         $res = Test-StrategyCandidate $exe $InstallDir $engineArgs $probe
         Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
         if ($res.AllOk) {
@@ -867,7 +924,140 @@ function Find-WorkingStrategy($State) {
     }
 
     Clear-Progress-Line
+    Write-DiagLog ("no preset opened every site; best: {0} ({1} built-in, {2} in all, failed: {3}); open untouched: {4}; left alone: {5}" -f
+        (Get-StrategyLabel ([pscustomobject]@{ strategy = $best.Index; ttl = $best.Ttl })), $best.Priority, $best.Passed,
+        (@($best.Failed) -join ', '), ($directOpen -join ', '), (@($best.Spare) -join ', '))
     return [pscustomobject]@{ Index = -1; Safe = $best.Index; Ttl = 0; SafeTtl = $best.Ttl; Spare = $best.Spare }
+}
+
+# ---------------------------------------------------------------- diagnostic log (1.5.3 only)
+
+# Appends a stamped line to the desktop log. The engine writes into the same file, so it is
+# opened for each line and shared.
+function Write-DiagLog([string]$Text) {
+    try {
+        $fs = New-Object IO.FileStream($DiagLog, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes(('{0} panel   {1}' -f (Get-Date -Format 'HH:mm:ss.fff'), $Text) + "`r`n")
+            $fs.Write($bytes, 0, $bytes.Length)
+        } finally { $fs.Close() }
+    } catch { }
+}
+
+# The names the engine may trace (`--trace-hosts`).
+function Write-TraceHosts([string]$Dir) {
+    try {
+        if (-not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
+        [IO.File]::WriteAllText((Join-Path $Dir 'trace-hosts.txt'), (($DiagHosts -join "`r`n") + "`r`n"),
+                                (New-Object Text.UTF8Encoding $false))
+    } catch { }
+}
+
+function Format-ProbeResult($R) {
+    $status = if ($R.Tls) { 'OPEN' } else { "FAIL $($R.Error)" }
+    $line = '{0,-22} {1,-15} {2,-16} tcp {3} ms, tls {4} ms' -f $R.Host, $R.Ip, $status, $R.TcpMs, $R.TlsMs
+    if ($R.Protocol) { $line += ", $($R.Protocol) ($($R.Cipher))" }
+    if ($R.Detail)   { $line += " | $($R.Detail)" }
+    if ($R.Cert)     { $line += " | certificate $($R.Cert)" }
+    if ($R.AllIps -and $R.AllIps -ne $R.Ip) { $line += " | DNS gave $($R.AllIps)" }
+    return $line
+}
+
+function Write-DiagProbes([string]$Title, $Results) {
+    if ($Title) { Write-DiagLog $Title }
+    foreach ($r in @($Results)) { Write-DiagLog ('    ' + (Format-ProbeResult $r)) }
+}
+
+# What curl (Windows' own, Schannel) sees fetching a page or a picture: connection, TLS, HTTP.
+function Write-DiagCurl([string]$Title, [string]$Url) {
+    $ErrorActionPreference = 'Continue'
+    Write-DiagLog "${Title}: GET $Url"
+    $out = @(& $Curl -v -sS -o NUL -m 12 -w 'result: HTTP %{http_code}, TLS done %{time_appconnect} s, total %{time_total} s, %{size_download} B from %{remote_ip}\n' $Url 2>&1 |
+             ForEach-Object { "$_" })
+    $code = $LASTEXITCODE
+    foreach ($line in $out) {
+        if ($line -match '^\* (Trying|Connected|schannel|ALPN|SSL|TLS|Closing|Recv|Send|Failed|Connection)' -or
+            $line -match '^< HTTP' -or $line -match '^(result|curl):') {
+            Write-DiagLog "    $line"
+        }
+    }
+    Write-DiagLog "    curl exit code $code"
+}
+
+function Write-DiagSystem($State) {
+    $ErrorActionPreference = 'Continue'
+    Write-DiagLog ('=' * 72)
+    Write-DiagLog "GhostDPI $AppVersion diagnostic log, $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem
+        Write-DiagLog "Windows: $($os.Caption) $($os.Version) (build $($os.BuildNumber)), $($os.OSArchitecture), $([Globalization.CultureInfo]::CurrentUICulture.Name)"
+    } catch { }
+    Write-DiagLog "PowerShell $($PSVersionTable.PSVersion), .NET $([Environment]::Version), administrator $(Test-Admin)"
+    Write-DiagLog ("settings: {0} (index {1}, TTL {2}, picked by hand {3}), DNS {4} ({5}), QUIC filter {6}, lists {7} (exclude {8}, include {9}), extra probe sites {10}, left alone [{11}]" -f
+        (Get-StrategyName $State.strategy), $State.strategy, $State.ttl, $State.manualStrategy, $State.dns, $State.dnsProfile,
+        $State.quic, $State.listMode, @($State.exclude).Count, @($State.include).Count, @($State.sites).Count, (@($State.autoExclude) -join ', '))
+    try {
+        foreach ($c in @(Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.NetAdapter.Status -eq 'Up' })) {
+            $v6 = @($c.IPv6Address | Where-Object { $_.IPAddress -notmatch '^(fe80|fc|fd)' }).Count -gt 0
+            Write-DiagLog ("network: {0} ({1}), gateway {2}, DNS servers {3}, public IPv6 {4}" -f $c.InterfaceAlias,
+                $c.InterfaceDescription, (@($c.IPv4DefaultGateway | ForEach-Object { $_.NextHop }) -join ', '),
+                (@($c.DNSServer | ForEach-Object { $_.ServerAddresses }) -join ', '), $v6)
+        }
+    } catch { }
+    $trace = @(& $Curl -s -m 6 'https://1.1.1.1/cdn-cgi/trace' 2>$null)
+    Write-DiagLog ("Cloudflare 1.1.1.1 answers from: " + (@($trace | Where-Object { $_ -match '^(colo|loc|tls|http)=' }) -join ' '))
+    $proxy = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+    $others = @(Get-Process -Name $OtherDpiTools -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
+    $vpn = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+        $_.Status -eq 'Up' -and $_.InterfaceDescription -match 'TAP-|WireGuard|Wintun|OpenVPN|VPN|Tailscale' } | ForEach-Object { $_.Name })
+    Write-DiagLog ("proxy {0}, other DPI tools [{1}], VPN adapters up [{2}]" -f [bool]($proxy -and $proxy.ProxyEnable -eq 1),
+        ($others -join ', '), ($vpn -join ', '))
+}
+
+# After Install / Repair: Roblox's image server at every address it is given, through the
+# installed preset and untouched, with TLS 1.2 and 1.3 alone, curl's view, and the routes.
+function Invoke-DiagnosticExtras($State) {
+    $ErrorActionPreference = 'Continue'
+    Write-Step (T 'diag_log_writing')
+    $cdn = 'tr.rbxcdn.com'
+    $ips = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt 4; $i++) {
+        Clear-DnsClientCache -ErrorAction SilentlyContinue
+        foreach ($a in @(Resolve-System $cdn) + @((Resolve-Doh $cdn).Ips)) { if ($a -and -not $ips.Contains($a)) { $ips.Add($a) } }
+    }
+    Write-DiagLog "$cdn resolves to: $($ips -join ', ')"
+    foreach ($a in @('23.220.72.157', '18.64.211.88', '65.9.9.54', '213.243.23.40')) { if (-not $ips.Contains($a)) { $ips.Add($a) } }
+    $list = @($ips | Select-Object -First 10)
+    $names = @($list | ForEach-Object { $cdn })
+
+    Write-DiagProbes "$cdn at each address, through the installed preset ($(Get-StrategyLabel $State)):" (Invoke-Probe $names $list -TimeoutMs 4000)
+    Write-DiagProbes "$cdn with TLS 1.2 only:" ([GhostProbe]::RunWith(@($cdn), $null, 4000, 3072))
+    Write-DiagProbes "$cdn with TLS 1.3 only:" ([GhostProbe]::RunWith(@($cdn), $null, 4000, 12288))
+    Write-DiagCurl 'curl through the installed preset' $DiagImage
+    Write-DiagCurl 'curl through the installed preset' 'https://www.roblox.com/'
+    Write-DiagCurl 'curl through the installed preset' 'https://discord.com/'
+
+    # Untouched: the engine with Direct (DNS over HTTPS only) instead of the service for a moment.
+    Stop-Engine
+    $proc = $null
+    try {
+        $proc = Start-Process -FilePath (Join-Path $InstallDir $EngineExe) -WorkingDirectory $InstallDir -WindowStyle Hidden -PassThru `
+                              -ArgumentList (Get-EngineArgs $DirectStrategy $State -TtlOverride 0 -DataDir $InstallDir)
+        Start-Sleep -Milliseconds 600
+        Write-DiagProbes "$cdn at each address, untouched (Direct):" (Invoke-Probe $names $list -TimeoutMs 4000)
+        Write-DiagProbes "the built-in sites, untouched (Direct):" (Invoke-Probe (Get-ProbeHosts $State) -TimeoutMs 4000)
+        Write-DiagCurl 'curl untouched (Direct)' $DiagImage
+    } finally {
+        if ($proc) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; [void](Wait-Until { $proc.HasExited }) }
+        Start-Service -Name $ServiceName -ErrorAction SilentlyContinue
+        [void](Wait-Until { (Get-EngineProcess).Count -gt 0 })
+    }
+
+    foreach ($t in @($list | Select-Object -First 2) + @(Resolve-System 'discord.com' | Select-Object -First 1)) {
+        Write-DiagLog "route to $t (tracert):"
+        foreach ($line in @(& tracert.exe -d -h 20 -w 400 $t 2>&1)) { if ("$line".Trim()) { Write-DiagLog "    $line" } }
+    }
+    Write-DiagLog 'the service runs again with the installed preset; the engine keeps adding what Roblox and Discord do'
 }
 
 # ---------------------------------------------------------------- panel actions
@@ -900,6 +1090,13 @@ function Invoke-Install {
     Write-Host ''
     if (-not (Confirm-Notice $state -Install)) { return }
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    try {                                      # the diagnostic log keeps the last 8 MB or so
+        if ((Test-Path -LiteralPath $DiagLog) -and (Get-Item -LiteralPath $DiagLog).Length -gt 8MB) {
+            Move-Item -LiteralPath $DiagLog -Destination ($DiagLog -replace '\.txt$', '-old.txt') -Force
+        }
+    } catch { }
+    Write-DiagSystem $state
+    Write-DiagLog 'Install / Repair started'
     Write-Step (T 'inst_step1')
     Stop-Engine
     try {
@@ -934,12 +1131,14 @@ function Invoke-Install {
         }
         $state.strategy = $chosen
         $state.ttl = $chosenTtl
+        Write-DiagLog ("installing {0}, left alone [{1}]" -f (Get-StrategyLabel $state), (@($state.autoExclude) -join ', '))
 
         Write-Step (T 'inst_step3')
         Sync-HostlistFiles $state $InstallDir
         Install-EngineService (Get-EngineArgs $chosen $state -DataDir $InstallDir -ForService)
     } catch {
         Clear-Progress-Line
+        Write-DiagLog "install failed: $($_.Exception.Message)"
         Write-Bad $_.Exception.Message
         Restore-PreviousService
         return
@@ -950,7 +1149,11 @@ function Invoke-Install {
 
     Write-Step (T 'inst_step4')
     Clear-DnsClientCache -ErrorAction SilentlyContinue
-    Show-AccessSummary (Invoke-Probe (Get-ProbeHosts $state)) -Manual:$state.manualStrategy
+    $final = Invoke-Probe (Get-ProbeHosts $state)
+    Write-DiagProbes 'last check, through the service:' $final
+    Show-AccessSummary $final -Manual:$state.manualStrategy
+    try { Invoke-DiagnosticExtras $state } catch { Write-DiagLog "diagnostic extras stopped: $($_.Exception.Message)" }
+    Write-Ok (T 'diag_log_saved' @($DiagLog))
 
     Write-Host ''
     Write-Host ("  " + (T 'inst_done' @($sw.Elapsed.TotalSeconds))) -ForegroundColor Green
@@ -1246,6 +1449,9 @@ function Invoke-SiteTest {
     $viaDoh = $null
     if (-not $r.Tls -and $doh.Ips.Count -gt 0) { $viaDoh = @(Invoke-Probe @($name) @($doh.Ips[0]))[0] }
     $check = if ($viaDoh) { $viaDoh } else { $r }
+    Write-DiagLog ("site test {0}: system DNS [{1}], DNS over HTTPS [{2}] (status {3})" -f $name, ($sys -join ', '),
+                   (@($doh.Ips) -join ', '), $doh.Status)
+    Write-DiagProbes '' @($r, $viaDoh | Where-Object { $_ })
 
     if ($r.Tls) {
         Write-Ok (T 'site_open_ok' @($r.TcpMs, $r.TlsMs))

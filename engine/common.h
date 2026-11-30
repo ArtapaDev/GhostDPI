@@ -11,7 +11,7 @@
 #include "windivert.h"
 #include "hostlist.h"
 
-#define GHOSTDPI_VERSION "1.5.2"
+#define GHOSTDPI_VERSION "1.5.3"
 #define GHOSTDPI_SERVICE L"GhostDPI"
 
 /* Byte order helpers (network <-> host); avoids pulling in Winsock. */
@@ -35,6 +35,8 @@ typedef struct {
     const char *exclude_file;  /* domains skipped by DPI desync */
     const char *include_file;  /* if set, only these domains get DPI desync */
     const char *log_file;      /* optional error/lifecycle log file */
+    const char *trace_file;    /* diagnostic trace (1.5.3): what happens to the traced names */
+    const char *trace_hosts;   /* the names the trace follows (none named: every name) */
 } ghost_opts;
 
 extern ghost_opts g_opts;
@@ -42,10 +44,13 @@ extern ghost_opts g_opts;
 void log_msg(const char *fmt, ...);
 void log_event(const char *fmt, ...);
 int  log_write_file(const char *path, const char *line);
+void trace_msg(const char *fmt, ...);   /* one line in the trace file, stamped to the millisecond */
 
 /* engine.c */
 extern hostlist g_exclude;     /* domains left alone */
 extern hostlist g_include;     /* when not empty, the only domains changed */
+extern hostlist g_trace;       /* names the diagnostic trace follows (empty: every name) */
+int  trace_wants(const char *name, size_t len);
 
 /* Where the engine's packets go: WinDivertSend in the service, a recorder in the self-test. */
 typedef void (*emit_fn)(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr);

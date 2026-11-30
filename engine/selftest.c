@@ -310,6 +310,39 @@ static void test_filter_combinations(void)
     check(bad == 0, "the packet filter compiles with every combination of options");
 }
 
+/* An inbound packet from 8.8.8.8:443 that is no SYN: `rst`, or data `p`. */
+static UINT make_inbound(UINT8 *buf, const UINT8 *p, UINT plen, int rst, UINT8 ttl)
+{
+    UINT len = make_tcp(buf, 7000, p, plen, 1, ttl);
+    PWINDIVERT_TCPHDR t = (PWINDIVERT_TCPHDR)(buf + 20);
+    t->Syn = 0;
+    t->Rst = rst ? 1 : 0;
+    WinDivertHelperCalcChecksums(buf, len, NULL, 0);
+    return len;
+}
+
+/* The diagnostic trace (1.5.3) also sees how a traced connection goes on. */
+static void test_trace_filter(void)
+{
+    static UINT8 rst[60], alert[80], sh[120], app[120], syn[60];
+    static const UINT8 alert_p[7] = { 21, 3, 3, 0, 2, 2, 40 };
+    static const UINT8 sh_p[60] = { 22, 3, 3, 0, 55, 2 }, app_p[60] = { 23, 3, 3, 0, 55 };
+    ghost_opts saved = g_opts;
+    UINT lr = make_inbound(rst, NULL, 0, 1, 120), la = make_inbound(alert, alert_p, 7, 0, 120);
+    UINT ls = make_inbound(sh, sh_p, sizeof sh_p, 0, 120), lp = make_inbound(app, app_p, sizeof app_p, 0, 120);
+    UINT lsyn = make_tcp(syn, 7000, NULL, 0, 1, 120);
+    int before, ok;
+
+    plain_opts();
+    before = !filter_takes(rst, lr, 0) && !filter_takes(syn, lsyn, 0);
+    g_opts.trace_file = "trace.txt";
+    ok = WinDivertHelperCompileFilter(engine_filter(), WINDIVERT_LAYER_NETWORK, NULL, 0, NULL, NULL) &&
+         filter_takes(rst, lr, 0) && filter_takes(alert, la, 0) && filter_takes(sh, ls, 0) &&
+         filter_takes(syn, lsyn, 0) && !filter_takes(app, lp, 0);
+    g_opts = saved;
+    check(before && ok, "the trace also captures a reset, a plain alert, a ServerHello and the SYN-ACK");
+}
+
 static void test_late_name(void)
 {
     static UINT8 hello[1800], p1[1500], p2[500], syn[60];
@@ -395,6 +428,56 @@ static void test_decoy_ttl(void)
     g_opts = saved;
 }
 
+static int file_has(const char *path, const char *needle)
+{
+    static char buf[16384];
+    FILE *fp = NULL;
+    size_t n;
+    if (fopen_s(&fp, path, "rb") != 0 || !fp) return 0;
+    n = fread(buf, 1, sizeof buf - 1, fp);
+    fclose(fp);
+    buf[n] = 0;
+    return strstr(buf, needle) != NULL;
+}
+
+/* The trace names a traced hello's server, its distance, the decoys and the cut, then the
+ * reset that ended it; a name off the list leaves no line. */
+static void test_trace_lines(void)
+{
+    static UINT8 hello[600], p[700], other[600], p2[700], syn[60], rst[60];
+    char path[MAX_PATH];
+    ghost_opts saved = g_opts;
+    WINDIVERT_ADDRESS out = net_addr(1), in = net_addr(0);
+    UINT hl = (UINT)tls_build_hello(hello, sizeof hello, "tr.rbxcdn.com"), l = make_tcp(p, 1000, hello, hl, 0, 128);
+    UINT ol = (UINT)tls_build_hello(other, sizeof other, "example.org"), l2 = make_tcp(p2, 1000, other, ol, 0, 128);
+    UINT lsyn = make_tcp(syn, 7000, NULL, 0, 1, 120), lr = make_inbound(rst, NULL, 0, 1, 61);
+    int ok;
+
+    GetTempPathA(sizeof path, path);
+    strcat_s(path, sizeof path, "ghostdpi-selftest-trace.txt");
+    DeleteFileA(path);
+    plain_opts();
+    g_opts.fake_ttl = 5;
+    g_opts.trace_file = path;
+    g_opts.trace_hosts = "trace-hosts.txt";    /* named: only the list (filled here by hand) */
+    hostlist_init(&g_trace);
+    hostlist_add(&g_trace, "rbxcdn.com");
+    engine_reset(); g_nsent = 0;
+    engine_handle_tcp(syn, lsyn, &in, record);
+    engine_handle_tcp(p, l, &out, record);
+    engine_handle_tcp(rst, lr, &in, record);
+    engine_handle_tcp(p2, l2, &out, record);
+    ok = file_has(path, "hello    tr.rbxcdn.com -> 8.8.8.8:443") && file_has(path, "SYN-ACK TTL 120 (8 hops)") &&
+         file_has(path, "1 decoy(s), TTL 5") && file_has(path, "cut after byte 2, second part first") &&
+         file_has(path, "reset    tr.rbxcdn.com from 8.8.8.8:443, TTL 61 (its SYN-ACK came with TTL 120)") &&
+         !file_has(path, "example.org");
+    hostlist_free(&g_trace);
+    hostlist_init(&g_trace);
+    DeleteFileA(path);
+    g_opts = saved;
+    check(ok, "the trace names a traced hello's server, distance, decoys, cut and reset, and no other name");
+}
+
 static void test_hostlist(void)
 {
     static const char req[] = "GET /index.html HTTP/1.1\r\nUser-Agent: test\r\nhOsT:  Example.ORG:80 \r\n\r\n";
@@ -468,6 +551,29 @@ static void test_dns_offline(void)
           dns_profile_valid("adguard") && dns_profile_valid("quad9") &&
           !dns_profile_valid("unknown-provider"),
           "DNS profile names validated");
+}
+
+/* A reply to tr.rbxcdn.com: a CNAME whose target points back into the question, an A and an
+ * AAAA record; then the same reply as NXDOMAIN with no answer. */
+static void test_dns_answer_text(void)
+{
+    static const UINT8 answers[] = {
+        0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 7, 4, 't', 'r', 'a', 'k', 0xC0, 15,
+        0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 2, 16, 168, 212,
+        0xC0, 12, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    };
+    UINT8 r[300];
+    char text[200], err[40];
+    UINT qlen = make_query(r, "tr.rbxcdn.com");
+    int type = dns_question_type(r, qlen);
+
+    memcpy(r + qlen, answers, sizeof answers);
+    r[2] = 0x81; r[3] = 0x80; r[7] = 3;
+    dns_answer_text(r, qlen + sizeof answers, text, sizeof text);
+    r[3] = 0x83; r[7] = 0;
+    dns_answer_text(r, qlen, err, sizeof err);
+    check(type == 1 && strcmp(text, "cname trak.rbxcdn.com, 2.16.168.212, 2001:db8:0:0:0:0:0:1") == 0 &&
+          strcmp(err, "rcode 3") == 0, "the trace reads DNS answers: CNAME, IPv4, IPv6 and errors");
 }
 
 static void test_dns_default(void)
@@ -598,10 +704,13 @@ int selftest_run(int with_network)
     test_filter();
     test_filter_match();
     test_filter_combinations();
+    test_trace_filter();
     test_late_name();
     test_decoy_ttl();
+    test_trace_lines();
     test_hostlist();
     test_dns_offline();
+    test_dns_answer_text();
     test_dns_default();
     if (with_network) { test_dns_online(); test_dns_burst(); }
     printf(g_failed ? "SELFTEST FAILED (%d)\n" : "SELFTEST OK\n", g_failed);
