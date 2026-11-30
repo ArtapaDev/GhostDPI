@@ -82,6 +82,36 @@ launching any application.
 - **Reliability:** automatic service recovery on crash plus a capped 32 KB event/error log
   (`engine-error.log`).
 
+## What GhostDPI changes on your PC
+Before GhostDPI first starts (Install or the manual window), the panel lists these changes and
+asks you to continue:
+- **Install** adds the `GhostDPI` Windows service, which starts with Windows, and the WinDivert
+  packet driver. The manual window uses the driver only while it stays open and installs nothing.
+- If your internet provider blocks sites, the engine changes the first packets of web connections
+  so the block cannot read them.
+- With the QUIC filter on, it stops QUIC start packets so browsers use regular HTTPS.
+- With DNS protection on, your DNS lookups (the names of the sites you open) go encrypted to the
+  DNS provider you chose (Cloudflare by default) instead of your internet provider. Install asks
+  whether to turn it on; **[6] Advanced** changes it later.
+- **[8] Uninstall** removes the service, the files and the shortcuts.
+
+## Privacy
+GhostDPI collects nothing about you: no statistics, no tracking, no account. It connects to:
+- your DNS provider, for DNS lookups while DNS protection is on;
+- test targets during Install, Diagnostics and Site test (a few well-known sites, `1.1.1.1`,
+  `8.8.8.8` and any site you test), for a ping or a TLS handshake that closes at once;
+- GitHub, only when you press **[7] Check updates**.
+
+## If Windows or your antivirus warns you
+GhostDPI's files are not code-signed yet. Windows SmartScreen may say "Windows protected your PC",
+an antivirus program can flag a new release by mistake, and on Windows 11 Smart App Control may
+block the unsigned files.
+- Download GhostDPI only from this repository's Releases page.
+- Compare the zip's SHA-256 with the `.sha256` file next to it, in PowerShell:
+  `Get-FileHash .\GhostDPI-<version>-win64.zip`
+- Do not turn off Microsoft Defender or Smart App Control for GhostDPI, and do not add exclusions.
+  Report a wrong detection at https://www.microsoft.com/wdsi/filesubmission and open an issue here.
+
 ## Folder layout
 
 ```

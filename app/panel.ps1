@@ -217,6 +217,7 @@ function Get-State {
         exclude    = @()
         include    = @()
         sites      = @()
+        consent    = ''
     }
     $result = [ordered]@{}
     foreach ($k in $defaults.Keys) {
@@ -258,6 +259,7 @@ function Get-State {
     $result.exclude = @($result.exclude | Where-Object { $_ } | Select-Object -Unique)
     $result.include = @($result.include | Where-Object { $_ } | Select-Object -Unique)
     $result.sites   = @($result.sites   | Where-Object { $_ } | Select-Object -Unique)
+    if ("$($result.consent)" -notin @('install', 'manual')) { $result.consent = '' }
     return [pscustomobject]$result
 }
 
@@ -785,9 +787,33 @@ function Find-WorkingStrategy($State) {
 
 # ---------------------------------------------------------------- panel actions
 
+# Before the first start, says what GhostDPI changes and where DNS lookups go, and asks.
+# An answer given at install also covers manual mode; one given in manual mode does not cover
+# an install. Returns $false when the user declines.
+function Confirm-Notice($State, [switch]$Install) {
+    $known = if ($Install) { @('install') } else { @('install', 'manual') }
+    if ($State.consent -in $known) { return $true }
+    Write-Step (T 'consent_title')
+    if ($Install) { Write-Info (T 'consent_service') } else { Write-Info (T 'consent_manual') }
+    Write-Info (T 'consent_packets')
+    if ($State.quic) { Write-Info (T 'consent_quic') }
+    if ($State.dns) { Write-Info (T 'consent_dns' @((Get-DnsDesc $State.dnsProfile))) }
+    else            { Write-Info (T 'consent_dns_off') }
+    Write-Info (T 'consent_nothing_else')
+    if (-not (Read-YesNo (T 'consent_ask'))) {
+        Write-Info (T 'consent_declined')
+        return $false
+    }
+    if ($Install) { $State.dns = Read-YesNo (T 'consent_ask_dns' @((Get-DnsShort $State.dnsProfile))) }
+    $State.consent = if ($Install) { 'install' } else { 'manual' }
+    Write-Host ''
+    return $true
+}
+
 function Invoke-Install {
     $state = Get-State
     Write-Host ''
+    if (-not (Confirm-Notice $state -Install)) { return }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     Write-Step (T 'inst_step1')
     Stop-Engine
@@ -874,6 +900,14 @@ function Invoke-ManualWindow {
         [void][Console]::ReadKey($true)
         return
     }
+
+    $consent = $state.consent
+    if (-not (Confirm-Notice $state)) {
+        Write-Host ''; Write-Host ("  " + (T 'press_any_close')) -ForegroundColor DarkGray
+        [void][Console]::ReadKey($true)
+        return
+    }
+    if ($state.consent -ne $consent) { Save-State $state }
 
     $resumeService = $false
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
