@@ -58,7 +58,7 @@ The control panel, manual runner and system tray default to **English**, automat
 
 | Key | Item | What it does |
 |---|---|---|
-| 1 | Install / Repair | First checks whether anything is blocked: if not, picks **Direct (DNS only)** and leaves your HTTPS connections untouched; otherwise measures which preset works (including automatic TTL tuning if needed). If no preset opens every test site, it installs the one that opens the most built-in test sites, **Balanced** on a tie, and leaves alone a test site that opens without GhostDPI but not with that preset. A preset you picked under Advanced is kept. Then installs the Windows service. |
+| 1 | Install / Repair | First checks whether anything is blocked: if not, picks **Direct (DNS only)** and leaves your HTTPS connections untouched; otherwise measures which preset works (including automatic TTL tuning if needed). If no preset opens every test site, it installs the one that opens the most built-in test sites, **Balanced** on a tie, and leaves alone a test site that opens without GhostDPI but not with that preset. A test site that your hosts file sends to a fixed address is left out of the measurement, and the panel says so if that address does not answer. A preset you picked under Advanced is kept. Then installs the Windows service. |
 | 2 | Manual Run | Opens a separate console window without installing; closing that window stops GhostDPI. |
 | 3 | Diagnostics | Checks ping, packet loss, IPv6, DNS, HTTPS, blocked sites, clock, proxy, VPN, other DPI tools and GhostDPI; copies an anonymized report to the clipboard. |
 | 4 | Site Test | Tests whether a domain opens and diagnoses DNS blocks, DPI blocks, certificate interception, or IP blocks. |

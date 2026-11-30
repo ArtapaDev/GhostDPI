@@ -15,8 +15,9 @@ $RootDir = Split-Path -Parent $ScriptDir
 $script:LangDict = $null
 Initialize-Language 'en'
 if (-not $script:LangDict.en.PSObject.Properties['strat_manual']) { throw "wrong dictionary loaded" }
-# The diagnostic build's desktop log goes to a temporary file here (1.5.3 only).
-$DiagLog = Join-Path $env:TEMP ("ghostdpi-test-log-{0}.txt" -f [guid]::NewGuid())
+# A hosts file of the test's own, empty until a check fills it.
+$HostsFile = Join-Path $env:TEMP ("ghostdpi-test-hosts-{0}" -f [guid]::NewGuid())
+Set-Content -LiteralPath $HostsFile -Value '' -Encoding ASCII
 
 $script:fails = 0
 function Check([string]$Name, $Actual, $Expected) {
@@ -30,8 +31,7 @@ $script:Plan = @{}
 $script:DefaultFail = @()
 $script:Tried = New-Object System.Collections.Generic.List[string]
 function Start-Process { param($FilePath, $WorkingDirectory, $WindowStyle, [switch]$PassThru, $ArgumentList)
-    $script:CurrentArgs = "$ArgumentList" -replace '\s+--trace\s.*$', ''    # the diagnostic trace's own arguments
-    $script:Tried.Add($script:CurrentArgs)
+    $script:CurrentArgs = "$ArgumentList"; $script:Tried.Add($script:CurrentArgs)
     return [pscustomobject]@{ HasExited = $false; Id = 0 } }
 function Start-Sleep { param($Milliseconds) }
 function Clear-DnsClientCache { param($ErrorAction) }
@@ -137,10 +137,21 @@ Check 'no internet: never chosen' "$($r.Safe)/$($r.SafeTtl)" '1/0'
 $r = Run @{ $light = @($cdn, 'gateway.discord.gg'); '--fake-ttl 6' = @($cdn) } $priority (New-TestState 0)
 Check 'fallback keeps its TTL' "$($r.Safe)/$($r.SafeTtl)" '1/6'
 
+# ---- the hosts file: pinned names are read, and measuring leaves them out
+Set-Content -LiteralPath $HostsFile -Encoding ASCII -Value @(
+    '# a comment', '127.0.0.1 localhost', '18.65.0.15 tr.rbxcdn.com t0.rbxcdn.com  # an old fix',
+    '1.2.3.4 TR.RBXCDN.COM', '0.0.0.0 discord.com.')
+$pins = @(Get-HostsPins @('tr.rbxcdn.com', 'discord.com', 'www.roblox.com'))
+Check 'hosts: pinned names read, the first line wins' (($pins | ForEach-Object { "$($_.Name)=$($_.Ip)" }) -join ',') 'tr.rbxcdn.com=18.65.0.15,discord.com=0.0.0.0'
+Set-Content -LiteralPath $HostsFile -Encoding ASCII -Value '18.65.0.15 tr.rbxcdn.com'
+$r = Run $tt.Clone() @($cdn) (New-TestState 0)
+Check 'hosts: the pinned image server is left out, so Balanced opens all' "$($r.Index)/$($r.Ttl)/$($script:Tried.Count)" '0/0/2'
+Set-Content -LiteralPath $HostsFile -Value '' -Encoding ASCII
+
 # ---- what the engine leaves alone
 $st = New-TestState 1; $st | Add-Member autoExclude @('rbxcdn.com')
 Check 'all mode: measured sites left alone' ((Get-ExcludeList $st) -join ',') 'rbxcdn.com'
-Check 'all mode: engine gets the exclude file' ((Get-EngineArgs 1 $st -DataDir 'C:\d') -like '*--exclude-file C:\d\exclude.txt*') True
+Check 'all mode: engine gets the exclude file' ((Get-EngineArgs 1 $st -DataDir 'C:\d') -like '*--exclude-file C:\d\exclude.txt') True
 $st.listMode = 'exclude'; $st.exclude = @('bank.example')
 Check 'exclude mode: the user list and the measured sites' ((Get-ExcludeList $st) -join ',') 'bank.example,rbxcdn.com'
 $st.listMode = 'include'; $st.include = @('discord.com')
@@ -161,15 +172,13 @@ function Sync-HostlistFiles($State, [string]$DataDir) { }
 function Install-EngineService([string]$EngineArgs) { $script:Installed = $EngineArgs }
 function Save-State($State, [string]$Path = $null) { $script:Saved = $State }
 function Remove-OldEngineFiles { }
-function Show-AccessSummary($Results, [switch]$Manual) { $script:SummaryManual = [bool]$Manual }
+function Show-AccessSummary($Results, [switch]$Manual) {
+    $script:SummaryManual = [bool]$Manual; $script:SummaryHosts = @($Results | ForEach-Object { $_.Host }) }
 function Read-YesNo([string]$Question) { return $false }
 function Write-Step([string]$Text) { $script:Steps += @($Text) }
 function Write-Info([string]$Text) { $script:Infos += @($Text) }
 function Write-Bad([string]$Text) { Write-Host "  bad: $Text" }
 function Restore-PreviousService { }
-function Write-DiagSystem($State) { }                 # 1.5.3: system details, real network
-function Invoke-DiagnosticExtras($State) { $script:Extras++ }   # 1.5.3: probes, curl, tracert
-$script:Extras = 0
 $script:Steps = @(); $script:Infos = @()
 Invoke-Install *> $null
 Check 'manual: kept, not measured' ($script:Installed -like '--split-sni --fake-badsum --fake-badseq --fake-repeat 2*') True
@@ -197,21 +206,15 @@ Check 'spared: saved' ($script:Saved.autoExclude -join ',') 'rbxcdn.com'
 Check 'spared: the service gets the exclude file' ($script:Installed -like '*--exclude-file*exclude.txt*') True
 Check 'spared: the panel says so' ($script:Infos -contains (T 'inst_info_spared' @(1))) True
 
-# ---- diagnostic build (1.5.3): the trace arguments, the log and its probe lines
-$st = New-TestState 1
-$a = Get-EngineArgs 1 $st -DataDir 'C:\d'
-Check 'diag: every engine traces into the log' ($a -like "*--trace $DiagLog --trace-hosts C:\d\trace-hosts.txt") True
-Check 'diag: install / repair ran the extras' ($script:Extras -ge 1) True
-$probeLines = @(Get-Content -LiteralPath $DiagLog | Where-Object { $_ -match ' panel   ' })
-Check 'diag: the log holds the measuring and the install' (@($probeLines | Where-Object { $_ -match 'installing ' }).Count -ge 1) True
-$r = [pscustomobject]@{ Host = 'tr.rbxcdn.com'; Ip = '1.2.3.4'; Tls = $false; Error = 'tls-reset'; TcpMs = 12; TlsMs = 30
-                        Protocol = ''; Cipher = ''; Detail = 'IOException: reset'; Cert = ''; AllIps = '1.2.3.4,5.6.7.8' }
-Check 'diag: a failed probe line' (Format-ProbeResult $r) 'tr.rbxcdn.com          1.2.3.4         FAIL tls-reset   tcp 12 ms, tls 30 ms | IOException: reset | DNS gave 1.2.3.4,5.6.7.8'
-$td = Join-Path $env:TEMP ("ghostdpi-test-{0}" -f [guid]::NewGuid())
-Write-TraceHosts $td
-Check 'diag: the trace list holds only the traced names' ((Get-Content -LiteralPath (Join-Path $td 'trace-hosts.txt')) -join ',') ($DiagHosts -join ',')
-Remove-Item -LiteralPath $td -Recurse -Force
-Remove-Item -LiteralPath $DiagLog -Force -ErrorAction SilentlyContinue
+# ---- the last check: a pinned name that does not answer is named, with the file, apart from the rest
+Set-Content -LiteralPath $HostsFile -Encoding ASCII -Value '18.65.0.15 tr.rbxcdn.com'
+$script:Plan = @{}; $script:DefaultFail = @($cdn); $script:CurrentArgs = ''
+$script:Warned = $null; $script:Infos = @()
+Invoke-Install *> $null
+Check 'hosts pin: the dead address is named' $script:Warned (T 'warn_hosts_pin' @('tr.rbxcdn.com', '18.65.0.15'))
+Check 'hosts pin: the file is shown' ($script:Infos -contains (T 'info_hosts_file' @($HostsFile))) True
+Check 'hosts pin: the summary leaves it out' (($script:SummaryHosts | Sort-Object) -join ',') 'cdn.discordapp.com,discord.com,gateway.discord.gg,www.roblox.com'
+Set-Content -LiteralPath $HostsFile -Value '' -Encoding ASCII
 
 # ---- labels and formatting
 $picked = New-TestState 2; $picked.manualStrategy = $true
@@ -238,6 +241,7 @@ Check 'state: spared sites read and cleaned' ((Get-State).autoExclude -join ',')
 '{"strategy":1}' | Set-Content -LiteralPath $tmp -Encoding UTF8
 Check 'state: 1.5.1 file spares nothing' @((Get-State).autoExclude).Count 0
 Remove-Item -LiteralPath $tmp -Force
+Remove-Item -LiteralPath $HostsFile -Force -ErrorAction SilentlyContinue
 
 Write-Host ''
 if ($script:fails) { Write-Host "$($script:fails) FAILED" -ForegroundColor Red; exit 1 }

@@ -23,10 +23,6 @@ void dns_handle_packet(HANDLE h, const UINT8 *pkt, UINT len, const WINDIVERT_ADD
  * Returns 0 for anything that is not a single standard query. */
 int dns_question_name(const UINT8 *msg, size_t len, char *name, size_t cap);
 
-/* Diagnostic trace (1.5.3): a query's question type, and a reply's answers as text. */
-int    dns_question_type(const UINT8 *msg, size_t len);
-size_t dns_answer_text(const UINT8 *msg, size_t len, char *out, size_t cap);
-
 /* Whether a query for `name` should be answered through DNS-over-HTTPS. */
 int dns_name_is_public(const char *name);
 

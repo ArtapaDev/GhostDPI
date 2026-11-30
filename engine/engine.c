@@ -29,7 +29,6 @@ static HANDLE g_quic = INVALID_HANDLE_VALUE;
 static volatile LONG g_stop;
 hostlist g_exclude;
 hostlist g_include;
-hostlist g_trace;
 
 static UINT8 g_fake_tls[600];
 static UINT g_fake_tls_len;
@@ -53,13 +52,6 @@ static int lists_allow(const char *name, size_t len)
     return 1;
 }
 
-/* The diagnostic trace (1.5.3) follows only the names on its list (a list it cannot read: none);
- * with no list named, every name. */
-int trace_wants(const char *name, size_t len)
-{
-    return g_opts.trace_file && name && len && (!g_opts.trace_hosts || hostlist_match(&g_trace, name, len));
-}
-
 const char *engine_quic_filter(void)
 {
     /* RFC 9000: QUIC v1/v2 Initial packets use Long Header (first byte >= 0xC0) and >= 1200 B. */
@@ -79,8 +71,7 @@ const char *engine_filter(void)
     char out[1536] = "";
     const char *sep = "";
     int need_name = g_opts.tls && (g_opts.split_sni || lists_active());
-    int trace = g_opts.trace_file != NULL && g_opts.tls;
-    int need_hops = ((g_opts.tls || g_opts.http) && g_opts.fake_ttl > 0) || trace;
+    int need_hops = (g_opts.tls || g_opts.http) && g_opts.fake_ttl > 0;
 
     if (g_opts.tls)
         filter_add(out, sizeof out, "(tcp.DstPort == 443 and tcp.PayloadLength > 5 and "
@@ -107,10 +98,6 @@ const char *engine_filter(void)
         filter_add(g_filter, sizeof g_filter, !g_opts.http ? "(inbound and tcp.Syn and tcp.Ack and tcp.SrcPort == 443)" :
                    !g_opts.tls ? "(inbound and tcp.Syn and tcp.Ack and tcp.SrcPort == 80)" :
                    "(inbound and tcp.Syn and tcp.Ack and (tcp.SrcPort == 443 or tcp.SrcPort == 80))", &sep);
-    if (trace)                                 /* the trace: how a traced connection goes on */
-        filter_add(g_filter, sizeof g_filter, "(inbound and tcp.SrcPort == 443 and (tcp.Rst or "
-                   "(tcp.PayloadLength == 7 and tcp.Payload[0] == 21) or (tcp.PayloadLength > 5 and "
-                   "tcp.Payload[0] == 22 and tcp.Payload[5] == 2)))", &sep);
     if (!sep[0])
         strcat_s(g_filter, sizeof g_filter, "false");      /* nothing to capture: the engine waits */
     strcat_s(g_filter, sizeof g_filter, ")");
@@ -144,7 +131,7 @@ static UINT flow_slot(const flow_key *k, UINT slots)
 }
 
 #define HOP_SLOTS 256
-static struct { flow_key k; int hops; int ttl; int used; } g_hops[HOP_SLOTS];
+static struct { flow_key k; int hops; int used; } g_hops[HOP_SLOTS];
 
 /* Routers between us and a server, from the TTL its SYN-ACK arrived with: servers start at 64,
  * 128 or 255. */
@@ -153,7 +140,6 @@ static void hops_learn(const flow_key *k, UINT8 ttl)
     UINT s = flow_slot(k, HOP_SLOTS);
     g_hops[s].k = *k;
     g_hops[s].hops = (ttl <= 64 ? 64 : ttl <= 128 ? 128 : 255) - ttl;
-    g_hops[s].ttl = ttl;
     g_hops[s].used = 1;
 }
 
@@ -161,95 +147,6 @@ static int hops_find(const flow_key *k)
 {
     UINT s = flow_slot(k, HOP_SLOTS);
     return g_hops[s].used && memcmp(&g_hops[s].k, k, sizeof *k) == 0 ? g_hops[s].hops : -1;
-}
-
-static int synack_ttl(const flow_key *k)
-{
-    UINT s = flow_slot(k, HOP_SLOTS);
-    return g_hops[s].used && memcmp(&g_hops[s].k, k, sizeof *k) == 0 ? g_hops[s].ttl : -1;
-}
-
-/* ---- the diagnostic trace (1.5.3): traced connections, so their reset, alert or ServerHello
- * can be named ---- */
-
-#define TRACE_SLOTS 256
-static struct { flow_key k; char name[96]; ULONGLONG since; int used; } g_traced[TRACE_SLOTS];
-
-static void flow_text(const flow_key *k, char *out, size_t cap)
-{
-    const UINT8 *b = (const UINT8 *)k->addr;
-    if ((k->addr[1] | k->addr[2] | k->addr[3]) == 0)
-        snprintf(out, cap, "%u.%u.%u.%u:%u", b[0], b[1], b[2], b[3], bswap16(k->rport));
-    else
-        snprintf(out, cap, "[%x:%x:%x:%x:%x:%x:%x:%x]:%u", b[0] << 8 | b[1], b[2] << 8 | b[3],
-                 b[4] << 8 | b[5], b[6] << 8 | b[7], b[8] << 8 | b[9], b[10] << 8 | b[11],
-                 b[12] << 8 | b[13], b[14] << 8 | b[15], bswap16(k->rport));
-}
-
-static void trace_flow(const flow_key *k, const char *name, size_t len)
-{
-    UINT s = flow_slot(k, TRACE_SLOTS);
-    size_t n = len < sizeof g_traced[s].name ? len : sizeof g_traced[s].name - 1;
-    g_traced[s].k = *k;
-    memcpy(g_traced[s].name, name, n);
-    g_traced[s].name[n] = 0;
-    g_traced[s].since = GetTickCount64();
-    g_traced[s].used = 1;
-}
-
-/* How a traced connection goes on: a reset (its TTL against the SYN-ACK's tells a middlebox from
- * the server), a plain-text TLS alert, or the ServerHello. */
-static void trace_inbound(const flow_key *k, PWINDIVERT_TCPHDR tcp, const UINT8 *p, UINT plen, UINT8 ttl)
-{
-    UINT s = flow_slot(k, TRACE_SLOTS);
-    char where[64];
-    ULONGLONG ms;
-
-    if (!g_traced[s].used || memcmp(&g_traced[s].k, k, sizeof *k) != 0 || tcp->Syn)
-        return;
-    flow_text(k, where, sizeof where);
-    ms = GetTickCount64() - g_traced[s].since;
-    if (tcp->Rst)
-        trace_msg("reset    %s from %s, TTL %u (its SYN-ACK came with TTL %d), %llu ms after the hello\n",
-                  g_traced[s].name, where, ttl, synack_ttl(k), ms);
-    else if (p && plen == 7 && p[0] == 21)
-        trace_msg("alert    %s from %s: level %u, description %u, TTL %u, %llu ms after the hello\n",
-                  g_traced[s].name, where, p[5], p[6], ttl, ms);
-    else if (p && plen > 5 && p[0] == 22 && p[5] == 2)
-        trace_msg("answered %s from %s (ServerHello), TTL %u, %llu ms after the hello\n",
-                  g_traced[s].name, where, ttl, ms);
-}
-
-/* What the engine did with a traced ClientHello or HTTP request. */
-static void trace_hello(const flow_key *k, const char *name, size_t name_len, UINT dlen, int ttl,
-                        UINT pos, int later, const char *note)
-{
-    char where[64], decoy[80], cut[48];
-    UINT decoys = 0;
-
-    trace_flow(k, name, name_len);
-    flow_text(k, where, sizeof where);
-    if (note) {
-        trace_msg("hello    %.*s -> %s, %u B: %s\n", (int)name_len, name, where, dlen, note);
-        return;
-    }
-    if (ttl >= 0)
-        decoys = (UINT)g_opts.fake_repeat * ((g_opts.fake_badsum ? 1u : 0u) + (g_opts.fake_badseq ? 1u : 0u) +
-                 (!g_opts.fake_badsum && !g_opts.fake_badseq && ttl > 0 ? 1u : 0u));
-    if (decoys == 0)
-        snprintf(decoy, sizeof decoy, "%s", ttl < 0 ? "no decoy (server too close)" : "no decoy");
-    else if (ttl > 0)
-        snprintf(decoy, sizeof decoy, "%u decoy(s), TTL %d%s%s", decoys, ttl,
-                 g_opts.fake_badsum ? ", bad checksum" : "", g_opts.fake_badseq ? ", old sequence" : "");
-    else
-        snprintf(decoy, sizeof decoy, "%u decoy(s), the request's TTL%s%s", decoys,
-                 g_opts.fake_badsum ? ", bad checksum" : "", g_opts.fake_badseq ? ", old sequence" : "");
-    if (pos == 0 || pos >= dlen)
-        snprintf(cut, sizeof cut, "%s", "not split");
-    else
-        snprintf(cut, sizeof cut, "cut after byte %u%s", pos, g_opts.reverse ? ", second part first" : "");
-    trace_msg("hello    %.*s -> %s, %u B%s, SYN-ACK TTL %d (%d hops), %s, %s\n", (int)name_len, name, where,
-              dlen, later ? " (name in a later segment)" : "", synack_ttl(k), hops_find(k), decoy, cut);
 }
 
 /* A ClientHello whose name lies beyond its first segment. */
@@ -369,7 +266,7 @@ static void desync(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr, co
     const UINT8 *payload, *fake;
     UINT fake_len;
     size_t sni_off = 0, sni_len = 0, host_off = 0;
-    int is_tls, has_sni = 0, ttl, later = name != NULL;
+    int is_tls, has_sni = 0, ttl;
 
     if (!WinDivertHelperParsePacket(pkt, len, NULL, NULL, NULL, NULL, NULL, &tcp, NULL,
                                     &data, &dlen, NULL, NULL) || !tcp || !data || dlen < 2) {
@@ -393,8 +290,6 @@ static void desync(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr, co
         if (g_opts.verbose && name)
             log_msg("skip: %.*s\n", (int)name_len, name);
         emit(pkt, len, addr);
-        if (trace_wants(name, name_len))
-            trace_hello(k, name, name_len, dlen, 0, 0, later, "left alone (site list)");
         return;
     }
     if (g_opts.verbose && name)
@@ -419,8 +314,6 @@ static void desync(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr, co
     if (g_opts.split_sni && has_sni)
         pos = (UINT)(sni_off + (sni_len > 1 ? sni_len / 2 : 0));
     send_split(emit, pkt, len, addr, hdr, tcp_off, payload, dlen, pos);
-    if (trace_wants(name, name_len))           /* after sending: the trace never delays a packet */
-        trace_hello(k, name, name_len, dlen, ttl, pos, later, NULL);
 }
 
 /* ---- ClientHellos longer than one segment ---- */
@@ -544,17 +437,11 @@ static void hello_rest(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr
                 log_msg("skip: %.*s\n", (int)n, name);
             emit(p->held, held_len, &p->held_addr);
             emit(pkt, len, addr);
-            if (trace_wants(name, n))
-                trace_hello(k, name, n, p->total, 0, 0, 1, "left alone (site list), name in a later segment");
             return;
         }
         desync(p->held, held_len, &p->held_addr, k, name, n, emit);
-    } else {
-        if (g_opts.verbose)
-            log_msg("desync: %.*s (tls, name in a later segment)\n", (int)n, name);
-        if (trace_wants(name, n))
-            trace_hello(k, name, n, p->total, 0, 0, 1,
-                        "name in a later segment, the first segment went out changed before it was known");
+    } else if (g_opts.verbose) {
+        log_msg("desync: %.*s (tls, name in a later segment)\n", (int)n, name);
     }
     if (g_opts.split_sni && off >= start && off + n <= start + dlen)
         send_split(emit, pkt, len, addr, (UINT)(payload - pkt), (UINT)((const UINT8 *)tcp - pkt),
@@ -582,12 +469,9 @@ void engine_handle_tcp(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr
     }
     flow_key_of(ip, ip6, tcp, addr->Outbound, &k);
     if (!addr->Outbound) {                     /* a SYN-ACK: how far the server is */
-        UINT8 ttl = ip ? ip->TTL : ip6->HopLimit;
         if (tcp->Syn && tcp->Ack)
-            hops_learn(&k, ttl);
+            hops_learn(&k, ip ? ip->TTL : ip6->HopLimit);
         emit(pkt, len, addr);
-        if (g_opts.trace_file)
-            trace_inbound(&k, tcp, (const UINT8 *)data, data ? dlen : 0, ttl);
         return;
     }
     payload = (const UINT8 *)data;
@@ -639,7 +523,6 @@ void engine_reset(void)
                                                   "www.w3.org", make_seed());
     memset(g_hops, 0, sizeof g_hops);
     memset(g_pending, 0, sizeof g_pending);
-    memset(g_traced, 0, sizeof g_traced);
 }
 
 int engine_run(void)
@@ -650,15 +533,6 @@ int engine_run(void)
 
     hostlist_init(&g_exclude);
     hostlist_init(&g_include);
-    hostlist_init(&g_trace);
-    if (g_opts.trace_hosts && !hostlist_load_file(&g_trace, g_opts.trace_hosts))
-        log_event("warning: could not read trace list: %s\n", g_opts.trace_hosts);
-    trace_msg("start %s: tls %d, http %d, split %d%s%s, badsum %d, badseq %d, decoy TTL %d, repeat %d, "
-              "DNS %s, QUIC filter %d, traced names %zu\n", GHOSTDPI_VERSION, g_opts.tls, g_opts.http,
-              g_opts.split_pos, g_opts.split_sni ? " + inside the name" : "",
-              g_opts.reverse ? " (second part first)" : "", g_opts.fake_badsum, g_opts.fake_badseq,
-              g_opts.fake_ttl, g_opts.fake_repeat, g_opts.dns ? g_opts.dns_profile : "off",
-              g_opts.block_quic, hostlist_count(&g_trace));
     if (g_opts.exclude_file) {
         if (hostlist_load_file(&g_exclude, g_opts.exclude_file))
             log_event("loaded %zu excluded domains\n", hostlist_count(&g_exclude));
@@ -685,7 +559,6 @@ int engine_run(void)
         if (g_opts.dns) dns_shutdown();
         hostlist_free(&g_exclude);
         hostlist_free(&g_include);
-        hostlist_free(&g_trace);
         return (int)err;
     }
     WinDivertSetParam(g_main, WINDIVERT_PARAM_QUEUE_TIME, 2000);
@@ -719,7 +592,6 @@ int engine_run(void)
     WinDivertClose(g_main);
     hostlist_free(&g_exclude);
     hostlist_free(&g_include);
-    hostlist_free(&g_trace);
     g_quic = g_main = INVALID_HANDLE_VALUE;
     log_event("GhostDPI engine stopped\n");
     return 0;
