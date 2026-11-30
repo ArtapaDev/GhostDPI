@@ -44,7 +44,7 @@ $ErrorActionPreference = 'Stop'
 # ---------------------------------------------------------------- settings
 
 $AppName     = 'GhostDPI'
-$AppVersion  = '1.5.0'
+$AppVersion  = '1.5.1'
 $Owner       = 'Artapa'
 $ServiceName = 'GhostDPI'
 $EngineExe   = 'ghostdpi-engine.exe'
@@ -88,12 +88,15 @@ $Strategies = @(
 # own setting). Measured first: a connection that blocks nothing should not have them changed.
 $DirectStrategy = 7
 
-# Extra TTL values tried automatically if none of the standard presets pass every probe site.
+# Extra TTL values tried automatically if none of the standard presets pass every probe site,
+# with each preset whose decoys a TTL keeps from the server: Balanced, then Light.
 $AutoTtlCandidates = @(3, 4, 6, 7, 8)
+$AutoTtlStrategies = @(0, 1)
 
 $DnsProfileKeys = @('cloudflare', 'standard', 'adblock', 'google', 'quad9')
 
-# Hosts commonly blocked by ISPs; measured quietly, never shown by name.
+# Hosts commonly blocked by ISPs; measured quietly, never shown by name. Measuring puts them
+# before the user's own sites.
 $DefaultProbeHosts = @(
     'discord.com', 'gateway.discord.gg', 'cdn.discordapp.com', 'www.roblox.com', 'tr.rbxcdn.com'
 )
@@ -144,7 +147,8 @@ function T([string]$Key, [object[]]$FmtArgs = @()) {
     if ($pack -and $pack.PSObject.Properties[$Key]) { $val = [string]$pack.$Key }
     elseif ($script:LangDict.en.PSObject.Properties[$Key]) { $val = [string]$script:LangDict.en.$Key }
     else { $val = $Key }
-    if ($FmtArgs -and $FmtArgs.Count -gt 0) { return ($val -f $FmtArgs) }
+    # Not `$FmtArgs -and ...`: a single argument of 0 (an idle engine's CPU) would read as false.
+    if ($FmtArgs.Count -gt 0) { return ($val -f $FmtArgs) }
     return $val
 }
 
@@ -221,6 +225,7 @@ function Get-State {
         version    = $AppVersion
         lang       = 'auto'
         strategy   = 0
+        manualStrategy = $false
         ttl        = 0
         dns        = $true
         dnsProfile = 'cloudflare'
@@ -246,6 +251,8 @@ function Get-State {
     } else {
         $result.strategy = 0
     }
+    # A preset picked under Advanced; Install / Repair keeps it instead of measuring again.
+    $result.manualStrategy = $result.manualStrategy -eq $true
 
     $ttl = 0
     if ([int]::TryParse("$($result.ttl)", [ref]$ttl) -and $ttl -ge 0 -and $ttl -le 64) {
@@ -317,6 +324,7 @@ function Test-EngineFiles([string]$Dir) {
 function Get-StrategyLabel($State) {
     $name = Get-StrategyName ([int]$State.strategy)
     if ([int]$State.ttl -gt 0) { return "$name (TTL $($State.ttl))" }
+    if ($State.manualStrategy) { return (T 'strat_manual' @($name)) }
     return $name
 }
 
@@ -737,21 +745,28 @@ function Test-StrategyCandidate([string]$Exe, [string]$WorkDir, [string]$EngineA
     [void](Wait-Until { $proc.HasExited })
     $controlOk = @($results | Where-Object { $ControlHosts -contains $_.Host -and $_.Tls }).Count -gt 0
     $passed = @($results | Where-Object { $_.Tls }).Count
+    $priority = @($results | Where-Object { $_.Tls -and $DefaultProbeHosts -contains $_.Host }).Count
     $allOk = $controlOk -and $passed -eq @($results).Count
-    return [pscustomobject]@{ ControlOk = $controlOk; AllOk = $allOk; Passed = $passed }
+    return [pscustomobject]@{ ControlOk = $controlOk; AllOk = $allOk; Passed = $passed; Priority = $priority }
 }
 
 function Find-WorkingStrategy($State) {
     $exe = Join-Path $InstallDir $EngineExe
     $probe = @(Get-ProbeHosts $State) + $ControlHosts
+    # Direct first, then the saved preset, then the rest; then the TTL presets with other TTLs.
     $order = New-Object System.Collections.Generic.List[int]
     $order.Add($DirectStrategy)
     if (-not $order.Contains([int]$State.strategy)) { $order.Add([int]$State.strategy) }
     for ($i = 0; $i -lt $Strategies.Count; $i++) { if (-not $order.Contains($i)) { $order.Add($i) } }
-    # Fallback when no candidate opens every site: the one that opened the most (earliest on a tie).
-    $safe = -1
-    $safeTtl = 0
-    $safePassed = -1
+    $candidates = New-Object System.Collections.Generic.List[object]
+    foreach ($i in $order) { $candidates.Add([pscustomobject]@{ Index = $i; Ttl = 0 }) }
+    foreach ($i in $AutoTtlStrategies) {
+        foreach ($t in $AutoTtlCandidates) { $candidates.Add([pscustomobject]@{ Index = $i; Ttl = $t }) }
+    }
+    # Fallback when no candidate opens every site: the one that opens the most default probe hosts,
+    # then the most sites. Balanced (strat_0) is the default and keeps a tie; between the others
+    # the earliest does.
+    $best = [pscustomobject]@{ Index = -1; Ttl = 0; Priority = -1; Passed = -1 }
     Initialize-Probe
 
     if (@(Invoke-Probe @('one.one.one.one', 'dns.google') @('1.1.1.1', '8.8.8.8') | Where-Object { $_.Tls }).Count -eq 0) {
@@ -770,35 +785,29 @@ function Find-WorkingStrategy($State) {
     }
 
     $n = 0
-    foreach ($i in $order) {
+    foreach ($c in $candidates) {
         $n++
-        Write-Progress-Line (T 'prog_measuring' @($n, $Strategies.Count))
-        $engineArgs = Get-EngineArgs $i $probeState -TtlOverride 0 -DataDir $InstallDir
+        if ($c.Ttl -eq 0) { Write-Progress-Line (T 'prog_measuring' @($n, $order.Count)) }
+        else { Write-Progress-Line (T 'prog_ttl' @($c.Ttl, ($n - $order.Count), ($candidates.Count - $order.Count))) }
+        $engineArgs = Get-EngineArgs $c.Index $probeState -TtlOverride $c.Ttl -DataDir $InstallDir
         $res = Test-StrategyCandidate $exe $InstallDir $engineArgs $probe
-        if ($res.ControlOk -and $res.Passed -gt $safePassed) { $safe = $i; $safeTtl = 0; $safePassed = $res.Passed }
-        if ($res.AllOk) {
-            Clear-Progress-Line
-            Write-Ok (T 'ok_found_strat' @((Get-StrategyName $i)))
-            return [pscustomobject]@{ Index = $i; Safe = $i; Ttl = 0; SafeTtl = 0 }
+        if ($res.ControlOk) {
+            $gain = $res.Priority - $best.Priority
+            if ($gain -eq 0) { $gain = $res.Passed - $best.Passed }
+            if ($gain -gt 0 -or ($gain -eq 0 -and $c.Index -eq 0 -and $c.Ttl -eq 0)) {
+                $best = [pscustomobject]@{ Index = $c.Index; Ttl = $c.Ttl; Priority = $res.Priority; Passed = $res.Passed }
+            }
         }
-    }
-
-    $tIdx = 0
-    foreach ($t in $AutoTtlCandidates) {
-        $tIdx++
-        Write-Progress-Line (T 'prog_ttl' @($t, $tIdx, $AutoTtlCandidates.Count))
-        $engineArgs = Get-EngineArgs 0 $probeState -TtlOverride $t -DataDir $InstallDir
-        $res = Test-StrategyCandidate $exe $InstallDir $engineArgs $probe
-        if ($res.ControlOk -and $res.Passed -gt $safePassed) { $safe = 0; $safeTtl = $t; $safePassed = $res.Passed }
         if ($res.AllOk) {
             Clear-Progress-Line
-            Write-Ok (T 'ok_found_ttl' @((Get-StrategyName 0), $t))
-            return [pscustomobject]@{ Index = 0; Safe = 0; Ttl = $t; SafeTtl = $t }
+            if ($c.Ttl -eq 0) { Write-Ok (T 'ok_found_strat' @((Get-StrategyName $c.Index))) }
+            else              { Write-Ok (T 'ok_found_ttl' @((Get-StrategyName $c.Index), $c.Ttl)) }
+            return [pscustomobject]@{ Index = $c.Index; Safe = $c.Index; Ttl = $c.Ttl; SafeTtl = $c.Ttl }
         }
     }
 
     Clear-Progress-Line
-    return [pscustomobject]@{ Index = -1; Safe = $safe; Ttl = 0; SafeTtl = $safeTtl }
+    return [pscustomobject]@{ Index = -1; Safe = $best.Index; Ttl = 0; SafeTtl = $best.Ttl }
 }
 
 # ---------------------------------------------------------------- panel actions
@@ -838,19 +847,28 @@ function Invoke-Install {
         Copy-Engine
         Write-Ok (T 'inst_verified' @($InstallDir))
 
-        Write-Step (T 'inst_step2')
-        $found = Find-WorkingStrategy $state
-        if ($found.Index -ge 0) {
-            $chosen = $found.Index
-            $chosenTtl = $found.Ttl
-            if ($chosen -eq $DirectStrategy) { Write-Info (T 'inst_info_direct') }
-        } elseif ($found.Safe -ge 0) {
-            $chosen = $found.Safe
-            $chosenTtl = $found.SafeTtl
-            Write-Warn (T 'inst_warn_partial' @((Get-StrategyName $chosen)))
-            Write-Info (T 'inst_info_other_vpn')
+        if ($state.manualStrategy) {
+            # A preset picked under Advanced stays; measuring would replace it.
+            Write-Step (T 'inst_step2_manual' @((Get-StrategyName $state.strategy)))
+            Write-Info (T 'inst_info_manual')
+            $chosen = [int]$state.strategy
+            $chosenTtl = [int]$state.ttl
         } else {
-            throw (T 'err_breaks_net')
+            Write-Step (T 'inst_step2')
+            $found = Find-WorkingStrategy $state
+            if ($found.Index -ge 0) {
+                $chosen = $found.Index
+                $chosenTtl = $found.Ttl
+                if ($chosen -eq $DirectStrategy) { Write-Info (T 'inst_info_direct') }
+            } elseif ($found.Safe -ge 0) {
+                $chosen = $found.Safe
+                $chosenTtl = $found.SafeTtl
+                $label = Get-StrategyLabel ([pscustomobject]@{ strategy = $chosen; ttl = $chosenTtl })
+                Write-Warn (T 'inst_warn_partial' @($label))
+                Write-Info (T 'inst_info_other_vpn')
+            } else {
+                throw (T 'err_breaks_net')
+            }
         }
         $state.strategy = $chosen
         $state.ttl = $chosenTtl
@@ -1404,15 +1422,20 @@ function Invoke-Advanced {
             '3' { $state.quic = -not $state.quic; Update-ActiveConfig $state }
             '4' {
                 Write-Host ''
+                Write-Host ("    [0] " + (T 'strat_auto')) -ForegroundColor Gray
                 for ($i = 0; $i -lt $Strategies.Count; $i++) {
                     Write-Host ("    [{0}] {1}" -f ($i + 1), (Get-StrategyName $i)) -ForegroundColor Gray
                 }
                 Write-Host ("  " + (T 'adv_strat_prompt')) -ForegroundColor Gray -NoNewline
                 $k = "$([Console]::ReadKey($true).KeyChar)"
                 $n = 0
-                if ([int]::TryParse($k, [ref]$n) -and $n -ge 1 -and $n -le $Strategies.Count) {
+                if ($k -eq '0') {
+                    $state.manualStrategy = $false
+                    Save-State $state
+                } elseif ([int]::TryParse($k, [ref]$n) -and $n -ge 1 -and $n -le $Strategies.Count) {
                     $state.strategy = $n - 1
                     $state.ttl = 0
+                    $state.manualStrategy = $true
                     Update-ActiveConfig $state
                 }
             }
@@ -1508,7 +1531,7 @@ function Write-MenuItem([string]$Key, [string]$Title, [string]$Value, [string]$H
     Write-Host '  ' -NoNewline
     Write-Host " $Key " -ForegroundColor Black -BackgroundColor DarkGreen -NoNewline
     Write-Host (' {0,-17}' -f $Title) -ForegroundColor White -NoNewline
-    if ($Value) { Write-Host ('{0,-22}' -f $Value) -ForegroundColor Green -NoNewline }
+    if ($Value) { Write-Host ('{0,-21} ' -f $Value) -ForegroundColor Green -NoNewline }
     Write-Host $Hint -ForegroundColor DarkGray
 }
 

@@ -58,12 +58,12 @@ The control panel, manual runner and system tray default to **English**, automat
 
 | Key | Item | What it does |
 |---|---|---|
-| 1 | Install / Repair | First checks whether anything is blocked: if not, picks **Direct (DNS only)** and leaves your HTTPS connections untouched; otherwise measures which preset works (including automatic TTL tuning if needed). Then installs the Windows service. |
+| 1 | Install / Repair | First checks whether anything is blocked: if not, picks **Direct (DNS only)** and leaves your HTTPS connections untouched; otherwise measures which preset works (including automatic TTL tuning if needed). If no preset opens every test site, it installs the one that opens the most built-in test sites, **Balanced** on a tie. A preset you picked under Advanced is kept. Then installs the Windows service. |
 | 2 | Manual Run | Opens a separate console window without installing; closing that window stops GhostDPI. |
 | 3 | Diagnostics | Checks ping, packet loss, IPv6, DNS, HTTPS, blocked sites, clock, proxy, VPN, other DPI tools and GhostDPI; copies an anonymized report to the clipboard. |
 | 4 | Site Test | Tests whether a domain opens and diagnoses DNS blocks, DPI blocks, certificate interception, or IP blocks. |
 | 5 | Stop / Start | Temporarily stops or starts the installed Windows service. |
-| 6 | Advanced | DNS protection, DNS profile (Cloudflare by default, Standard, Ad-blocking via AdGuard, Google, Quad9), QUIC filter, preset selection, site exclude/include lists, language, system tray, shortcuts and service log. |
+| 6 | Advanced | DNS protection, DNS profile (Cloudflare by default, Standard, Ad-blocking via AdGuard, Google, Quad9), QUIC filter, preset selection (**Automatic** lets Install / Repair measure again), site exclude/include lists, language, system tray, shortcuts and service log. |
 | 7 | Check Updates | Checks GitHub for a newer GhostDPI release and, on an installed copy, offers to download and install it with your settings kept. |
 | 8 | Uninstall | Removes the Windows service, Program Files copy and shortcuts completely (through Windows' uninstaller when the setup program installed GhostDPI). |
 
@@ -155,3 +155,5 @@ Install Visual Studio C++ Build Tools (x64) and Inno Setup 7, then run:
   program (`scripts\setup.iss`) and a `.sha256` file for each.
 - `scripts\make-logo.ps1` — draws `app\ghostdpi.ico` and the pictures in `assets\` from the
   logo; run it only after changing the logo.
+- `scripts\test-panel.ps1` — tests how Install / Repair picks a preset, with simulated
+  measurements; it needs no administrator rights and starts no engine.
