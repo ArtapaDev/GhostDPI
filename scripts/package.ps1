@@ -63,6 +63,7 @@ $shipFiles = @(
     'app\panel.ps1',
     'app\tray.ps1',
     'app\lang.json',
+    'app\ghostdpi.ico',
     'licenses\LICENSE-windivert.txt',
     'bin\ghostdpi-engine.exe',
     'bin\WinDivert.dll',

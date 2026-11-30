@@ -165,7 +165,10 @@ function Get-LangSettingLabel([string]$Setting) {
 
 # ---------------------------------------------------------------- output
 
-function Write-Step([string]$Text) { Write-Host "  ► $Text" -ForegroundColor Cyan }
+function Write-Step([string]$Text) {
+    Write-Host '  ► ' -ForegroundColor Green -NoNewline
+    Write-Host $Text -ForegroundColor White
+}
 function Write-Ok([string]$Text)   { Write-Host "    √ $Text" -ForegroundColor Green }
 function Write-Warn([string]$Text) { Write-Host "    ! $Text" -ForegroundColor Yellow }
 function Write-Bad([string]$Text)  { Write-Host "    × $Text" -ForegroundColor Red }
@@ -475,7 +478,7 @@ function Copy-Engine {
         }
         $targetApp = Join-Path $InstallDir 'app'
         New-Item -ItemType Directory -Path $targetApp -Force | Out-Null
-        foreach ($appFile in 'panel.ps1', 'tray.ps1', 'lang.json') {
+        foreach ($appFile in 'panel.ps1', 'tray.ps1', 'lang.json', 'ghostdpi.ico') {
             $p = Join-Path $ScriptDir $appFile
             if (Test-Path -LiteralPath $p) {
                 Copy-Item -LiteralPath $p -Destination (Join-Path $targetApp $appFile) -Force
@@ -548,6 +551,7 @@ function Install-Shortcuts([switch]$WithDesktop) {
         $items += @{ Name = (T 'sc_tray_name'); Args = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$trayScript`""; Win = 7; Desc = (T 'sc_tray_desc') }
     }
 
+    $icon = Join-Path $base 'app\ghostdpi.ico'
     foreach ($it in $items) {
         $sc = $shell.CreateShortcut((Join-Path $StartMenuDir $it.Name))
         $sc.TargetPath = $PowerShell
@@ -555,6 +559,7 @@ function Install-Shortcuts([switch]$WithDesktop) {
         $sc.WorkingDirectory = $base
         $sc.WindowStyle = $it.Win
         $sc.Description = $it.Desc
+        if (Test-Path -LiteralPath $icon) { $sc.IconLocation = "$icon,0" }
         $sc.Save()
     }
     if ($WithDesktop) {
@@ -565,6 +570,7 @@ function Install-Shortcuts([switch]$WithDesktop) {
         $sc.WorkingDirectory = $base
         $sc.WindowStyle = 1
         $sc.Description = T 'sc_panel_desc'
+        if (Test-Path -LiteralPath $icon) { $sc.IconLocation = "$icon,0" }
         $sc.Save()
     }
 }
@@ -898,6 +904,7 @@ function Invoke-ManualWindow {
     $state = Get-State
     Initialize-Language $state.lang
     $Host.UI.RawUI.WindowTitle = T 'man_title' @($AppName, $AppVersion)
+    Set-WindowIcon
     try { $Host.UI.RawUI.BackgroundColor = 'Black'; $Host.UI.RawUI.ForegroundColor = 'Gray' } catch { }
     Clear-Host
     Show-Header
@@ -1499,10 +1506,74 @@ function Write-Row([string]$Label, [string]$Value, [ConsoleColor]$Color = 'White
 
 function Write-MenuItem([string]$Key, [string]$Title, [string]$Value, [string]$Hint) {
     Write-Host '  ' -NoNewline
-    Write-Host " $Key " -ForegroundColor Black -BackgroundColor DarkCyan -NoNewline
+    Write-Host " $Key " -ForegroundColor Black -BackgroundColor DarkGreen -NoNewline
     Write-Host (' {0,-17}' -f $Title) -ForegroundColor White -NoNewline
-    if ($Value) { Write-Host ('{0,-22}' -f $Value) -ForegroundColor Cyan -NoNewline }
+    if ($Value) { Write-Host ('{0,-22}' -f $Value) -ForegroundColor Green -NoNewline }
     Write-Host $Hint -ForegroundColor DarkGray
+}
+
+# Puts the logo on this console window's title bar and taskbar button. A shortcut's icon is lost
+# when the panel restarts itself as administrator, so the window gets it here. The taskbar shows
+# every PowerShell window under PowerShell's icon, so the window also gets its own taskbar
+# identity (Artapa.GhostDPI) with the logo. Best effort: in Windows Terminal nothing changes.
+function Set-WindowIcon {
+    $file = Join-Path $ScriptDir 'ghostdpi.ico'
+    if (-not (Test-Path -LiteralPath $file)) { return }
+    try {
+        Add-Type -AssemblyName System.Drawing
+        if (-not ('GhostWindow' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class GhostWindow {
+    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("shell32.dll")] static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore {
+        void GetCount(out uint count);
+        void GetAt(uint index, out PropertyKey key);
+        void GetValue(ref PropertyKey key, out PropVariant value);
+        void SetValue(ref PropertyKey key, ref PropVariant value);
+        void Commit();
+    }
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    struct PropertyKey { public Guid Fmtid; public uint Pid; }
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    struct PropVariant { [FieldOffset(0)] public ushort Vt; [FieldOffset(8)] public IntPtr Value; }
+
+    // System.AppUserModel: RelaunchCommand (2), RelaunchIconResource (3),
+    // RelaunchDisplayNameResource (4), then ID (5).
+    public static void SetTaskbarIdentity(IntPtr hwnd, string id, string icon, string command, string name) {
+        Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+        IPropertyStore store;
+        if (SHGetPropertyStoreForWindow(hwnd, ref iid, out store) != 0) return;
+        try {
+            Set(store, 2, command); Set(store, 3, icon); Set(store, 4, name); Set(store, 5, id);
+            store.Commit();
+        } finally { Marshal.ReleaseComObject(store); }
+    }
+    static void Set(IPropertyStore store, uint pid, string text) {
+        PropertyKey key = new PropertyKey();
+        key.Fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"); key.Pid = pid;
+        PropVariant value = new PropVariant();
+        value.Vt = 31;   // VT_LPWSTR
+        value.Value = Marshal.StringToCoTaskMemUni(text);
+        try { store.SetValue(ref key, ref value); } finally { Marshal.FreeCoTaskMem(value.Value); }
+    }
+}
+'@
+        }
+        $hwnd = [GhostWindow]::GetConsoleWindow()
+        if ($hwnd -eq [IntPtr]::Zero) { return }
+        # The window keeps using these handles, so they stay alive with the script.
+        $script:WindowIcons = (New-Object System.Drawing.Icon($file, 32, 32)), (New-Object System.Drawing.Icon($file, 16, 16))
+        [void][GhostWindow]::SendMessage($hwnd, 0x80, [IntPtr]1, $script:WindowIcons[0].Handle)   # WM_SETICON, ICON_BIG
+        [void][GhostWindow]::SendMessage($hwnd, 0x80, [IntPtr]0, $script:WindowIcons[1].Handle)   # WM_SETICON, ICON_SMALL
+        $command = "`"$PowerShell`" -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $ScriptDir 'panel.ps1')`""
+        [GhostWindow]::SetTaskbarIdentity($hwnd, 'Artapa.GhostDPI', "$file,0", $command, $AppName)
+    } catch { }
 }
 
 function Show-Header {
@@ -1511,14 +1582,14 @@ function Show-Header {
     $version = " $AppVersion"
     $brand = "by $Owner "
     Write-Host ''
-    Write-Host ("  ┌{0}┐" -f ('─' * $width)) -ForegroundColor DarkCyan
-    Write-Host '  │' -ForegroundColor DarkCyan -NoNewline
+    Write-Host ("  ┌{0}┐" -f ('─' * $width)) -ForegroundColor DarkGreen
+    Write-Host '  │' -ForegroundColor DarkGreen -NoNewline
     Write-Host $title -ForegroundColor White -NoNewline
     Write-Host $version -ForegroundColor DarkGray -NoNewline
     Write-Host (' ' * ($width - $title.Length - $version.Length - $brand.Length)) -NoNewline
     Write-Host $brand -ForegroundColor DarkGray -NoNewline
-    Write-Host '│' -ForegroundColor DarkCyan
-    Write-Host ("  └{0}┘" -f ('─' * $width)) -ForegroundColor DarkCyan
+    Write-Host '│' -ForegroundColor DarkGreen
+    Write-Host ("  └{0}┘" -f ('─' * $width)) -ForegroundColor DarkGreen
     Write-Host ''
 }
 
@@ -1639,6 +1710,7 @@ if ($Diagnostics) {
         return
     }
     $Host.UI.RawUI.WindowTitle = T 'diag_title' @($AppName, $AppVersion)
+    Set-WindowIcon
     try { $Host.UI.RawUI.BackgroundColor = 'Black'; $Host.UI.RawUI.ForegroundColor = 'Gray' } catch { }
     Clear-Host
     Show-Header
@@ -1658,6 +1730,7 @@ if (-not (Test-Admin)) {
 }
 
 $Host.UI.RawUI.WindowTitle = "$AppName $AppVersion"
+Set-WindowIcon
 try { $Host.UI.RawUI.BackgroundColor = 'Black'; $Host.UI.RawUI.ForegroundColor = 'Gray' } catch { }
 [Console]::CursorVisible = $false
 

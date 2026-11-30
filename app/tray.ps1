@@ -77,15 +77,25 @@ function TT([string]$LangCode, [string]$Key, [object[]]$FmtArgs = @()) {
     return $val
 }
 
+# The logo with a status dot in its lower right corner (a plain dot without the logo file).
+$LogoFile = Join-Path $ScriptDir 'ghostdpi.ico'
 function New-StatusIcon([System.Drawing.Color]$Color) {
     $bmp = New-Object System.Drawing.Bitmap(16, 16)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $g.Clear([System.Drawing.Color]::Transparent)
-    $ring = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(220, 20, 24, 30), 1.5)
+    $ring = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(230, 20, 24, 30), 1.5)
     $fill = New-Object System.Drawing.SolidBrush($Color)
-    $g.FillEllipse($fill, 2, 2, 12, 12)
-    $g.DrawEllipse($ring, 2, 2, 12, 12)
+    if (Test-Path -LiteralPath $LogoFile) {
+        $logo = New-Object System.Drawing.Icon($LogoFile, 16, 16)
+        $g.DrawIcon($logo, (New-Object System.Drawing.Rectangle(0, 0, 16, 16)))
+        $logo.Dispose()
+        $g.FillEllipse($fill, 8.5, 8.5, 6.5, 6.5)
+        $g.DrawEllipse($ring, 8.5, 8.5, 6.5, 6.5)
+    } else {
+        $g.FillEllipse($fill, 2, 2, 12, 12)
+        $g.DrawEllipse($ring, 2, 2, 12, 12)
+    }
     $g.Dispose(); $fill.Dispose(); $ring.Dispose()
     $hIcon = $bmp.GetHicon()
     $icon = [System.Drawing.Icon]::FromHandle($hIcon).Clone()

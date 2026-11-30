@@ -1,3 +1,5 @@
+<img src="assets/logo-256.png" width="96" align="right" alt="GhostDPI logo">
+
 # GhostDPI
 
 GhostDPI opens websites blocked by your internet provider's DPI (Deep Packet Inspection) or DNS

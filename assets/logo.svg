@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000">
+  <!-- GhostDPI's mark, in the Artapa product-icon family: a white-to-mint shield with split-packet
+       bars, a #181818 gap and an emerald-to-teal ring, on a #181818 tile with 22.5% corners. It is
+       the mark on artapa.com (public/hosts/ghostdpi/favicon.svg) with the ring and the gap made as
+       thick as Ghostify's (Berk's choice "B", 2026-11-30): 65 and 52 units outside the shield's
+       edge, where they were 35 and 23. scripts/make-logo.ps1 draws the same geometry into
+       app/ghostdpi.ico and the PNGs in this folder. -->
+  <defs>
+    <linearGradient id="ring" gradientUnits="userSpaceOnUse" x1="200" y1="160" x2="800" y2="840">
+      <stop offset="0" stop-color="#34d399"/>
+      <stop offset="0.5" stop-color="#10b981"/>
+      <stop offset="1" stop-color="#0d9488"/>
+    </linearGradient>
+    <linearGradient id="body" gradientUnits="userSpaceOnUse" x1="500" y1="205" x2="500" y2="808">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.55" stop-color="#e6fff5"/>
+      <stop offset="1" stop-color="#a7f3d0"/>
+    </linearGradient>
+    <path id="shield" d="M500 205C592 244 680 268 748 282V492C748 644 644 748 500 808C356 748 252 644 252 492V282C320 268 408 244 500 205Z"/>
+  </defs>
+  <rect width="1000" height="1000" rx="225" fill="#181818"/>
+  <use href="#shield" fill="url(#ring)" stroke="url(#ring)" stroke-width="234" stroke-linejoin="round"/>
+  <use href="#shield" fill="#181818" stroke="#181818" stroke-width="104" stroke-linejoin="round"/>
+  <use href="#shield" fill="url(#body)"/>
+  <rect x="352" y="424" width="116" height="46" rx="23" fill="#181818"/>
+  <rect x="514" y="424" width="134" height="46" rx="23" fill="#181818"/>
+  <rect x="352" y="514" width="176" height="46" rx="23" fill="#181818"/>
+  <rect x="574" y="514" width="74" height="46" rx="23" fill="#181818"/>
+</svg>
