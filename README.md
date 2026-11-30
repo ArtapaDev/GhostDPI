@@ -13,7 +13,22 @@ and ping stay unchanged. It uses about 9–10 MB of memory and almost no CPU.
 
 ## Quick start (what to click)
 
-After extracting GhostDPI, you only ever need these three launchers in the main folder:
+### Setup program (recommended)
+1. Download `GhostDPI-Setup-<version>.exe` from the Releases page and run it.
+2. Optionally tick **Create a desktop shortcut**, then finish the wizard. GhostDPI goes to
+   `C:\Program Files\GhostDPI`, with shortcuts in the Start menu and an entry in Windows'
+   installed apps.
+3. On the last page, leave **Open GhostDPI to measure and install the service** ticked: the
+   panel measures your connection and installs the background service.
+
+**Updates:** press **7** in the panel. When a newer version exists, GhostDPI downloads its setup,
+checks the SHA-256, installs it and keeps your settings. From a command prompt:
+`powershell -ExecutionPolicy Bypass -File "C:\Program Files\GhostDPI\app\panel.ps1" -Update`
+
+To remove GhostDPI, use Windows' installed apps (or **8** in the panel).
+
+### Zip (no setup program)
+After extracting the zip, you only ever need these three launchers in the main folder:
 
 | File | Purpose |
 |---|---|
@@ -46,8 +61,8 @@ The control panel, manual runner and system tray default to **English**, automat
 | 4 | Site test | Tests whether a domain opens and diagnoses DNS blocks, DPI blocks, certificate interception, or IP blocks. |
 | 5 | Stop / Start | Temporarily stops or starts the installed Windows service. |
 | 6 | Advanced | DNS protection, DNS profile (Cloudflare by default, Standard, Ad-blocking via AdGuard, Google, Quad9), QUIC filter, preset selection, site exclude/include lists, language, system tray, shortcuts and service log. |
-| 7 | Check updates | Checks GitHub for a newer GhostDPI release. |
-| 8 | Uninstall | Removes the Windows service, Program Files copy and shortcuts completely. |
+| 7 | Check updates | Checks GitHub for a newer GhostDPI release and, on an installed copy, offers to download and install it with your settings kept. |
+| 8 | Uninstall | Removes the Windows service, Program Files copy and shortcuts completely (through Windows' uninstaller when the setup program installed GhostDPI). |
 
 All probes open a verified TLS handshake and close immediately without requesting a page or
 launching any application.
@@ -128,8 +143,9 @@ GhostDPI/
 ```
 
 ## Building and packaging
-Install Visual Studio C++ Build Tools (x64), then run:
+Install Visual Studio C++ Build Tools (x64) and Inno Setup 7, then run:
 - `scripts\build.ps1` — compiles `bin\ghostdpi-engine.exe` (`/W4 /sdl /guard:cf`), runs its
   41-check self-test and updates the SHA-256 fingerprints in `app\panel.ps1`.
 - `scripts\package.ps1` — verifies all hashes and encoding, then creates a clean, shareable
-  `dist\GhostDPI-<version>-win64.zip` archive and `.sha256` file.
+  `dist\GhostDPI-<version>-win64.zip` archive, the `dist\GhostDPI-Setup-<version>.exe` setup
+  program (`scripts\setup.iss`) and a `.sha256` file for each.

@@ -18,6 +18,11 @@
     -VerboseEngine  With -Manual: show live per-domain activity in the manual window.
     -Diagnostics    Run network diagnostics directly and wait for a key.
     -ToggleService  Start or stop the installed service safely (used by the tray helper).
+    -Update         Download and install the latest GitHub release when it is newer.
+    -Install        Run Install / Repair at once, then show the panel (used by the setup).
+    -ApplyUpdate    Restart the installed service with its saved settings (used by the setup).
+    -Uninstall      Remove the service, the driver service and the shortcuts without asking
+                    (used by Windows' uninstaller before it deletes the files).
     -Lang           Override UI language for this run ('en' or 'tr').
 #>
 [CmdletBinding()]
@@ -27,6 +32,10 @@ param(
     [switch]$VerboseEngine,
     [switch]$Diagnostics,
     [switch]$ToggleService,
+    [switch]$Update,
+    [switch]$Install,
+    [switch]$ApplyUpdate,
+    [switch]$Uninstall,
     [ValidateSet('', 'en', 'tr')][string]$Lang = ''
 )
 
@@ -35,7 +44,7 @@ $ErrorActionPreference = 'Stop'
 # ---------------------------------------------------------------- settings
 
 $AppName     = 'GhostDPI'
-$AppVersion  = '1.4.1'
+$AppVersion  = '1.5.0'
 $Owner       = 'Artapa'
 $ServiceName = 'GhostDPI'
 $EngineExe   = 'ghostdpi-engine.exe'
@@ -437,7 +446,8 @@ function Remove-LegacySetup {
 
 # Files of earlier layouts; removed only once the new service runs.
 function Remove-OldEngineFiles {
-    foreach ($old in 'goodbyedpi.exe', 'ghostdpi.log', 'GhostDPI.ps1', 'GhostDPI-Tray.ps1', 'lang.json') {
+    foreach ($old in 'goodbyedpi.exe', 'ghostdpi.log', 'GhostDPI.ps1', 'GhostDPI-Tray.ps1', 'lang.json',
+                     'GhostDPI-Manuel.cmd', 'GhostDPI-Tepsi.cmd', 'GhostDPI-Tepsi.ps1') {
         Remove-Item -LiteralPath (Join-Path $InstallDir $old) -Force -ErrorAction SilentlyContinue
     }
 }
@@ -1271,7 +1281,8 @@ function Invoke-ServiceLog {
     }
 }
 
-function Invoke-UpdateCheck {
+# Returns $true once a newer release is installed; -Yes installs it without asking.
+function Invoke-UpdateCheck([switch]$Yes) {
     Write-Host ''
     Write-Step (T 'upd_step')
     Write-Info (T 'upd_cur' @($AppName, $AppVersion))
@@ -1284,10 +1295,51 @@ function Invoke-UpdateCheck {
         $rel = ($raw -join '') | ConvertFrom-Json
         $latest = ("$($rel.tag_name)").TrimStart('v', 'V')
         if (-not $latest) { Write-Warn (T 'upd_no_rel'); return }
-        if ([version]$latest -gt [version]$AppVersion) { Write-Warn (T 'upd_new' @($latest, $rel.html_url)) }
-        else { Write-Ok (T 'upd_latest' @($AppVersion)) }
+        $newer = [version]$latest -gt [version]$AppVersion
     } catch {
         Write-Warn (T 'upd_err_parse')
+        return
+    }
+    if (-not $newer) { Write-Ok (T 'upd_latest' @($AppVersion)); return }
+    Write-Warn (T 'upd_new' @($latest, $rel.html_url))
+    # Only an installed copy updates itself; a copy run from a download folder shows the link.
+    if (-not (Test-Path -LiteralPath (Join-Path $InstallDir 'app\panel.ps1'))) { return }
+    if ($Yes -or (Read-YesNo (T 'upd_ask'))) { return (Install-LatestRelease $rel $latest) }
+}
+
+# Downloads the release's setup into the install folder (writable by administrators only, so
+# nothing can swap it after the check), compares it with the release's .sha256 file and runs it
+# silently; the setup then restarts the service with the saved settings.
+function Install-LatestRelease($Release, [string]$Version) {
+    $name = "GhostDPI-Setup-$Version.exe"
+    $prefix = "https://github.com/$UpdateRepo/releases/download/"
+    $exe = @($Release.assets | Where-Object { $_.name -eq $name }) | Select-Object -First 1
+    $sum = @($Release.assets | Where-Object { $_.name -eq "$name.sha256" }) | Select-Object -First 1
+    if (-not $exe -or -not $sum -or -not "$($exe.browser_download_url)".StartsWith($prefix) -or
+        -not "$($sum.browser_download_url)".StartsWith($prefix)) {
+        Write-Warn (T 'upd_no_setup' @($Release.html_url))
+        return $false
+    }
+    $dir = Join-Path $InstallDir 'update'
+    $setup = Join-Path $dir $name
+    try {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        Write-Info (T 'upd_downloading' @($name))
+        & $Curl -sfL --proto =https --proto-redir =https --retry 3 -m 300 -H 'User-Agent: GhostDPI' -o $setup $exe.browser_download_url 2>$null
+        $sumText = & $Curl -sfL --proto =https --proto-redir =https --retry 3 -m 30 -H 'User-Agent: GhostDPI' $sum.browser_download_url 2>$null
+        if (-not (Test-Path -LiteralPath $setup) -or -not $sumText) { Write-Warn (T 'upd_err_fetch'); return $false }
+        $expected = ("$sumText".Trim() -split '\s+')[0]
+        if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $expected) {
+            Write-Bad (T 'upd_bad_hash')
+            return $false
+        }
+        Write-Info (T 'upd_installing' @($Version))
+        $proc = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+        if (-not $proc -or $proc.ExitCode -ne 0) { Write-Bad (T 'upd_failed' @($proc.ExitCode)); return $false }
+        Write-Ok (T 'upd_done' @($Version))
+        return $true
+    } finally {
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -1396,17 +1448,29 @@ function Invoke-Advanced {
     }
 }
 
-function Invoke-Uninstall {
-    Write-Host ''
-    if (-not (Read-YesNo (T 'uninst_ask'))) { Write-Info (T 'uninst_cancel'); return }
-    Write-Step (T 'uninst_step')
+# Stops and removes the service, the driver services, the tray and the shortcuts; files stay.
+function Remove-Installation {
     Stop-TrayProcess
     Stop-Engine
     Remove-ServiceEntry $ServiceName
     Remove-LegacySetup
     Remove-Shortcuts
-    Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
     Clear-DnsClientCache -ErrorAction SilentlyContinue
+}
+
+function Invoke-Uninstall {
+    Write-Host ''
+    # Installed by the setup program: Windows' uninstaller asks first, then removes everything,
+    # this panel's own files included, so the panel closes.
+    $uninstaller = Join-Path $InstallDir 'unins000.exe'
+    if (Test-Path -LiteralPath $uninstaller) {
+        Start-Process -FilePath $uninstaller
+        exit
+    }
+    if (-not (Read-YesNo (T 'uninst_ask'))) { Write-Info (T 'uninst_cancel'); return }
+    Write-Step (T 'uninst_step')
+    Remove-Installation
+    Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
     Write-Ok (T 'uninst_done')
 }
 
@@ -1520,6 +1584,30 @@ if ($Status) {
     return
 }
 
+# Run by the setup program and Windows' uninstaller, which are already elevated.
+if ($ApplyUpdate -or $Uninstall) {
+    if (-not (Test-Admin)) { exit 1 }
+    if ($Uninstall) { Remove-Installation; return }
+    if (Test-ServiceInstalled) {
+        try { Update-ActiveConfig (Get-State) } catch { exit 1 }
+    }
+    return
+}
+
+if ($Update) {
+    if (-not (Test-Admin)) {
+        $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Update"
+        if ($Lang) { $argStr += " -Lang $Lang" }
+        Start-Process -FilePath $PowerShell -Verb RunAs -ArgumentList $argStr
+        return
+    }
+    [void](Invoke-UpdateCheck -Yes)
+    Write-Host ''
+    Write-Host ("  " + (T 'press_any_close')) -ForegroundColor DarkGray
+    [void][Console]::ReadKey($true)
+    return
+}
+
 if ($Manual) {
     if (-not (Test-Admin)) {
         $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Manual"
@@ -1563,6 +1651,7 @@ if ($Diagnostics) {
 
 if (-not (Test-Admin)) {
     $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    if ($Install) { $argStr += ' -Install' }
     if ($Lang) { $argStr += " -Lang $Lang" }
     Start-Process -FilePath $PowerShell -Verb RunAs -ArgumentList $argStr
     return
@@ -1571,6 +1660,16 @@ if (-not (Test-Admin)) {
 $Host.UI.RawUI.WindowTitle = "$AppName $AppVersion"
 try { $Host.UI.RawUI.BackgroundColor = 'Black'; $Host.UI.RawUI.ForegroundColor = 'Gray' } catch { }
 [Console]::CursorVisible = $false
+
+# Opened by the setup after a first install: Install / Repair at once, then the panel.
+if ($Install) {
+    Clear-Host
+    Show-Header
+    try { Invoke-Install } catch { Clear-Progress-Line; Write-Bad (T 'error_prefix' @($_.Exception.Message)) }
+    Write-Host ''
+    Write-Host ("  " + (T 'press_any_panel')) -ForegroundColor DarkGray
+    [void][Console]::ReadKey($true)
+}
 
 while ($true) {
     Clear-Host
@@ -1589,7 +1688,14 @@ while ($true) {
             '4' { Invoke-SiteTest }
             '5' { if ($installed) { Invoke-Toggle } else { Write-Host ''; Write-Warn (T 'warn_install_first') } }
             '6' { Invoke-Advanced; $pause = $false }
-            '7' { Invoke-UpdateCheck }
+            '7' {
+                if (Invoke-UpdateCheck) {
+                    # The files on disk are the new version now: open it and close this one.
+                    Start-Sleep -Seconds 2
+                    Start-Process -FilePath $PowerShell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $InstallDir 'app\panel.ps1')`""
+                    exit
+                }
+            }
             '8' { if ($installed) { Invoke-Uninstall } else { Write-Host ''; Write-Warn (T 'warn_not_inst') } }
         }
     } catch {

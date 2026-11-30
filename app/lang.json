@@ -1,6 +1,6 @@
 {
   "en": {
-    "yes_no_hint": "[Y/N]",
+    "yes_no_hint": "[y/n]",
     "yes_keys": "yY",
     "on": "On",
     "off": "Off",
@@ -254,6 +254,13 @@
     "upd_new": "New version available: {0} ({1})",
     "upd_latest": "You are on the latest version ({0}).",
     "upd_err_parse": "Could not read release information.",
+    "upd_ask": "Update now?",
+    "upd_downloading": "Downloading {0}…",
+    "upd_bad_hash": "The download does not match its SHA-256 checksum; nothing was changed.",
+    "upd_no_setup": "This release has no setup program; download it from {0}",
+    "upd_installing": "Installing {0}…",
+    "upd_failed": "The setup failed (code {0}); the previous version stays.",
+    "upd_done": "Updated to {0}.",
 
     "tray_missing": "System tray file (app\\tray.ps1) not found.",
     "tray_started": "System tray icon started (check near the clock).",
@@ -285,7 +292,6 @@
     "uninst_cancel": "Cancelled.",
     "uninst_step": "Uninstalling",
     "uninst_done": "GhostDPI removed. Files in this folder remain if you want to install again.",
-
     "row_status": "Status",
     "row_preset": "Preset",
     "row_list": "List",
@@ -344,7 +350,7 @@
     "tray_tip_none": "GhostDPI {0} — Not installed"
   },
   "tr": {
-    "yes_no_hint": "[E/H]",
+    "yes_no_hint": "[e/h]",
     "yes_keys": "eEyY",
     "on": "Açık",
     "off": "Kapalı",
@@ -598,6 +604,13 @@
     "upd_new": "Yeni sürüm mevcut: {0} ({1})",
     "upd_latest": "En güncel sürümü kullanıyorsunuz ({0}).",
     "upd_err_parse": "Sürüm bilgisi okunamadı.",
+    "upd_ask": "Şimdi güncellensin mi?",
+    "upd_downloading": "{0} indiriliyor…",
+    "upd_bad_hash": "İndirilen dosya SHA-256 özetiyle uyuşmuyor; hiçbir şey değiştirilmedi.",
+    "upd_no_setup": "Bu sürümde kurulum programı yok; şuradan indirin: {0}",
+    "upd_installing": "{0} kuruluyor…",
+    "upd_failed": "Kurulum başarısız oldu (kod {0}); önceki sürüm duruyor.",
+    "upd_done": "{0} sürümüne güncellendi.",
 
     "tray_missing": "Sistem tepsisi dosyası (app\\tray.ps1) bulunamadı.",
     "tray_started": "Sistem tepsisi simgesi başlatıldı (saatin yanında görünür).",
@@ -629,7 +642,6 @@
     "uninst_cancel": "Vazgeçildi.",
     "uninst_step": "Kaldırılıyor",
     "uninst_done": "GhostDPI kaldırıldı. Bu klasördeki dosyalar duruyor; istediğiniz zaman yeniden kurabilirsiniz.",
-
     "row_status": "Durum",
     "row_preset": "Ayar",
     "row_list": "Liste",

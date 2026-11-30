@@ -1,4 +1,5 @@
-# Packages a verified, ready-to-share GhostDPI release ZIP and its SHA-256 file in dist\.
+# Packages a verified, ready-to-share GhostDPI release ZIP, the setup program (Inno Setup 7,
+# scripts\setup.iss) and their SHA-256 files in dist\.
 # Refuses to package if any binary in bin\ does not match the hashes recorded in app\panel.ps1.
 # Copyright (c) 2026 Artapa. MIT License (LICENSE).
 [CmdletBinding()]
@@ -102,3 +103,16 @@ $sizeKb = [Math]::Round((Get-Item -LiteralPath $zipPath).Length / 1KB, 1)
 
 Write-Host "Packaged $zipPath ($sizeKb KB)"
 Write-Host "SHA-256  $zipHash"
+
+# The setup installs the same files into Program Files; the panel's update downloads it and
+# checks it against its .sha256 file.
+$iscc = Join-Path $env:ProgramFiles 'Inno Setup 7\ISCC.exe'
+if (-not (Test-Path -LiteralPath $iscc)) { throw 'Inno Setup 7 (ISCC.exe) not found; install it to build the setup.' }
+& $iscc /Q "/DAppVersion=$version" "/O$dist" (Join-Path $PSScriptRoot 'setup.iss')
+if ($LASTEXITCODE -ne 0) { throw "Setup build failed ($LASTEXITCODE)." }
+$setupName = "GhostDPI-Setup-$version.exe"
+$setupPath = Join-Path $dist $setupName
+$setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLower()
+[IO.File]::WriteAllText("$setupPath.sha256", "$setupHash  $setupName`r`n", (New-Object Text.UTF8Encoding $false))
+Write-Host "Packaged $setupPath ($([Math]::Round((Get-Item -LiteralPath $setupPath).Length / 1KB, 1)) KB)"
+Write-Host "SHA-256  $setupHash"
