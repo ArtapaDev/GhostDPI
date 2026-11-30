@@ -31,7 +31,7 @@ public static class GhostTrayNative {
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $ServiceName = 'GhostDPI'
-$AppVersion  = '1.2.0'
+$AppVersion  = '1.4.1'
 $ScriptDir   = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $RootDir     = if ((Split-Path -Leaf $ScriptDir) -eq 'app') { Split-Path -Parent $ScriptDir } else { $ScriptDir }
 $InstallDir  = Join-Path $env:ProgramFiles 'GhostDPI'
