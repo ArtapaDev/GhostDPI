@@ -44,7 +44,7 @@ $ErrorActionPreference = 'Stop'
 # ---------------------------------------------------------------- settings
 
 $AppName     = 'GhostDPI'
-$AppVersion  = '1.5.1'
+$AppVersion  = '1.5.2'
 $Owner       = 'Artapa'
 $ServiceName = 'GhostDPI'
 $EngineExe   = 'ghostdpi-engine.exe'
@@ -65,7 +65,7 @@ $UpdateRepo = 'ArtapaDev/GhostDPI'
 # SHA-256 of the files in bin/, written by scripts/build.ps1. A file that does not match is never run.
 # BEGIN ENGINE HASHES
 $EngineFiles = [ordered]@{
-    'ghostdpi-engine.exe' = '82a74af480449974d02173dde72fa71590a1e3bd8ed45c52ab339cd408a95365'
+    'ghostdpi-engine.exe' = '56e53e50ec182fe070f3d8ee4fb20af07f6460f6c868417641269a54dc532f0e'
     'WinDivert.dll'       = '6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e'
     'WinDivert64.sys'     = 'e69b5ba3f0cd6cfb2983e442636e7f0b342b61b15264b0328317d4559c82cf50'
 }
@@ -89,9 +89,11 @@ $Strategies = @(
 $DirectStrategy = 7
 
 # Extra TTL values tried automatically if none of the standard presets pass every probe site,
-# with each preset whose decoys a TTL keeps from the server: Balanced, then Light.
-$AutoTtlCandidates = @(3, 4, 6, 7, 8)
-$AutoTtlStrategies = @(0, 1)
+# lowest first, each with the presets whose decoys a TTL keeps from the server: Short TTL (a
+# decoy, then the request whole, as zapret's Türk Telekom setting does), Light, then Balanced.
+# A preset's own TTL is not measured twice.
+$AutoTtlCandidates = @(4, 3, 5, 6, 8)
+$AutoTtlStrategies = @(6, 1, 0)
 
 $DnsProfileKeys = @('cloudflare', 'standard', 'adblock', 'google', 'quad9')
 
@@ -234,6 +236,7 @@ function Get-State {
         exclude    = @()
         include    = @()
         sites      = @()
+        autoExclude = @()
         consent    = ''
     }
     $result = [ordered]@{}
@@ -278,6 +281,8 @@ function Get-State {
     $result.exclude = @($result.exclude | Where-Object { $_ } | Select-Object -Unique)
     $result.include = @($result.include | Where-Object { $_ } | Select-Object -Unique)
     $result.sites   = @($result.sites   | Where-Object { $_ } | Select-Object -Unique)
+    # Probe sites that opened untouched while the measured preset broke them (Find-WorkingStrategy).
+    $result.autoExclude = @($result.autoExclude | Where-Object { $_ } | Select-Object -Unique)
     if ("$($result.consent)" -notin @('install', 'manual')) { $result.consent = '' }
     return [pscustomobject]$result
 }
@@ -290,10 +295,19 @@ function Save-State($State, [string]$Path = $null) {
     $State | ConvertTo-Json | Set-Content -LiteralPath $target -Encoding UTF8
 }
 
+# The sites the engine leaves alone: the user's exclude list in exclude mode, plus the probe sites
+# measuring left untouched unless the user limits GhostDPI to an include list.
+function Get-ExcludeList($State) {
+    $items = @()
+    if ($State.listMode -eq 'exclude') { $items += @($State.exclude) }
+    if ($State.listMode -ne 'include') { $items += @($State.autoExclude) }
+    return @($items | Where-Object { $_ } | Select-Object -Unique)
+}
+
 function Sync-HostlistFiles($State, [string]$DataDir) {
     $enc = New-Object Text.UTF8Encoding $false
     foreach ($pair in @(
-        @{ File = 'exclude.txt'; Items = @($State.exclude) },
+        @{ File = 'exclude.txt'; Items = @(Get-ExcludeList $State) },
         @{ File = 'include.txt'; Items = @($State.include) }
     )) {
         $p = Join-Path $DataDir $pair.File
@@ -376,12 +390,12 @@ function Get-EngineArgTokens(
     if (-not $State.quic) { $tokens.Add('--no-quic-block') }
 
     $dir = if ($DataDir) { $DataDir } else { Get-ActiveDataDir }
-    if ($State.listMode -eq 'exclude' -and @($State.exclude).Count -gt 0) {
-        $tokens.Add('--exclude-file')
-        $tokens.Add((Join-Path $dir 'exclude.txt'))
-    } elseif ($State.listMode -eq 'include' -and @($State.include).Count -gt 0) {
+    if ($State.listMode -eq 'include' -and @($State.include).Count -gt 0) {
         $tokens.Add('--include-file')
         $tokens.Add((Join-Path $dir 'include.txt'))
+    } elseif (@(Get-ExcludeList $State).Count -gt 0) {
+        $tokens.Add('--exclude-file')
+        $tokens.Add((Join-Path $dir 'exclude.txt'))
     }
 
     if ($ForService) {
@@ -740,14 +754,39 @@ function Test-StrategyCandidate([string]$Exe, [string]$WorkDir, [string]$EngineA
         throw (T 'err_engine_start')
     }
     Clear-DnsClientCache -ErrorAction SilentlyContinue
-    $results = Invoke-Probe $Probe -TimeoutMs 2500
+    $results = Invoke-Probe $Probe -TimeoutMs 2000
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     [void](Wait-Until { $proc.HasExited })
     $controlOk = @($results | Where-Object { $ControlHosts -contains $_.Host -and $_.Tls }).Count -gt 0
-    $passed = @($results | Where-Object { $_.Tls }).Count
-    $priority = @($results | Where-Object { $_.Tls -and $DefaultProbeHosts -contains $_.Host }).Count
-    $allOk = $controlOk -and $passed -eq @($results).Count
-    return [pscustomobject]@{ ControlOk = $controlOk; AllOk = $allOk; Passed = $passed; Priority = $priority }
+    $open = @($results | Where-Object { $_.Tls } | ForEach-Object { $_.Host })
+    $priority = @($open | Where-Object { $DefaultProbeHosts -contains $_ }).Count
+    $allOk = $controlOk -and $open.Count -eq @($results).Count
+    return [pscustomobject]@{
+        ControlOk = $controlOk; AllOk = $allOk; Passed = $open.Count; Priority = $priority; Open = $open
+        Failed = @($results | Where-Object { -not $_.Tls } | ForEach-Object { $_.Host })
+    }
+}
+
+# The decoy TTL a preset sets itself (0: none).
+function Get-StrategyTtl([int]$Index) {
+    if ($Strategies[$Index].Args -match '--fake-ttl\s+(\d+)') { return [int]$Matches[1] }
+    return 0
+}
+
+# What measuring leaves alone for a probe site that opens untouched: a built-in host's whole domain
+# (tr.rbxcdn.com: rbxcdn.com, so the same service's other servers too), a user's site as typed.
+function Get-SpareDomain([string]$HostName) {
+    if ($DefaultProbeHosts -contains $HostName) { return (($HostName -split '\.')[-2..-1] -join '.') }
+    return $HostName
+}
+
+# Whether a measured result beats the best so far: more default probe hosts, then more sites.
+# Balanced (strat_0) is the default and keeps a tie; between the others the earliest does.
+function Test-BetterResult($Res, $Best, [int]$Index, [int]$Ttl) {
+    if (-not $Res.ControlOk) { return $false }
+    $gain = $Res.Priority - $Best.Priority
+    if ($gain -eq 0) { $gain = $Res.Passed - $Best.Passed }
+    return ($gain -gt 0 -or ($gain -eq 0 -and $Index -eq 0 -and $Ttl -eq 0))
 }
 
 function Find-WorkingStrategy($State) {
@@ -760,13 +799,14 @@ function Find-WorkingStrategy($State) {
     for ($i = 0; $i -lt $Strategies.Count; $i++) { if (-not $order.Contains($i)) { $order.Add($i) } }
     $candidates = New-Object System.Collections.Generic.List[object]
     foreach ($i in $order) { $candidates.Add([pscustomobject]@{ Index = $i; Ttl = 0 }) }
-    foreach ($i in $AutoTtlStrategies) {
-        foreach ($t in $AutoTtlCandidates) { $candidates.Add([pscustomobject]@{ Index = $i; Ttl = $t }) }
+    foreach ($t in $AutoTtlCandidates) {
+        foreach ($i in $AutoTtlStrategies) {
+            if ($t -ne (Get-StrategyTtl $i)) { $candidates.Add([pscustomobject]@{ Index = $i; Ttl = $t }) }
+        }
     }
-    # Fallback when no candidate opens every site: the one that opens the most default probe hosts,
-    # then the most sites. Balanced (strat_0) is the default and keeps a tie; between the others
-    # the earliest does.
-    $best = [pscustomobject]@{ Index = -1; Ttl = 0; Priority = -1; Passed = -1 }
+    # Fallback when no candidate opens every site: the best result (Test-BetterResult).
+    $best = [pscustomobject]@{ Index = -1; Ttl = 0; Priority = -1; Passed = -1; Failed = @(); Spare = @() }
+    $directOpen = @()
     Initialize-Probe
 
     if (@(Invoke-Probe @('one.one.one.one', 'dns.google') @('1.1.1.1', '8.8.8.8') | Where-Object { $_.Tls }).Count -eq 0) {
@@ -782,6 +822,7 @@ function Find-WorkingStrategy($State) {
         listMode   = 'all'
         exclude    = @()
         include    = @()
+        autoExclude = @()
     }
 
     $n = 0
@@ -791,23 +832,42 @@ function Find-WorkingStrategy($State) {
         else { Write-Progress-Line (T 'prog_ttl' @($c.Ttl, ($n - $order.Count), ($candidates.Count - $order.Count))) }
         $engineArgs = Get-EngineArgs $c.Index $probeState -TtlOverride $c.Ttl -DataDir $InstallDir
         $res = Test-StrategyCandidate $exe $InstallDir $engineArgs $probe
-        if ($res.ControlOk) {
-            $gain = $res.Priority - $best.Priority
-            if ($gain -eq 0) { $gain = $res.Passed - $best.Passed }
-            if ($gain -gt 0 -or ($gain -eq 0 -and $c.Index -eq 0 -and $c.Ttl -eq 0)) {
-                $best = [pscustomobject]@{ Index = $c.Index; Ttl = $c.Ttl; Priority = $res.Priority; Passed = $res.Passed }
-            }
+        if ($c.Index -eq $DirectStrategy) { $directOpen = $res.Open }
+        if (Test-BetterResult $res $best $c.Index $c.Ttl) {
+            $best = [pscustomobject]@{ Index = $c.Index; Ttl = $c.Ttl; Priority = $res.Priority; Passed = $res.Passed
+                                       Failed = $res.Failed; Spare = @() }
         }
         if ($res.AllOk) {
             Clear-Progress-Line
-            if ($c.Ttl -eq 0) { Write-Ok (T 'ok_found_strat' @((Get-StrategyName $c.Index))) }
-            else              { Write-Ok (T 'ok_found_ttl' @((Get-StrategyName $c.Index), $c.Ttl)) }
-            return [pscustomobject]@{ Index = $c.Index; Safe = $c.Index; Ttl = $c.Ttl; SafeTtl = $c.Ttl }
+            Write-Ok (T 'ok_found_strat' @((Get-StrategyLabel ([pscustomobject]@{ strategy = $c.Index; ttl = $c.Ttl }))))
+            return [pscustomobject]@{ Index = $c.Index; Safe = $c.Index; Ttl = $c.Ttl; SafeTtl = $c.Ttl; Spare = @() }
         }
     }
 
+    # A probe site that opened untouched but fails with the best preset is not blocked on this
+    # connection, and the preset breaks it (an image server on Türk Telekom, 2026-11-30): measure the
+    # preset once more with those sites left alone.
+    $spare = @($best.Failed | Where-Object { $directOpen -contains $_ } | ForEach-Object { Get-SpareDomain $_ } |
+               Select-Object -Unique)
+    if ($best.Index -ge 0 -and $best.Index -ne $DirectStrategy -and $spare.Count -gt 0) {
+        Write-Progress-Line (T 'prog_spare')
+        $spareState = $probeState.PSObject.Copy()
+        $spareState.autoExclude = $spare
+        $dir = Join-Path $env:TEMP 'GhostDPI-measure'
+        Sync-HostlistFiles $spareState $dir
+        $engineArgs = Get-EngineArgs $best.Index $spareState -TtlOverride $best.Ttl -DataDir $dir
+        $res = Test-StrategyCandidate $exe $InstallDir $engineArgs $probe
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+        if ($res.AllOk) {
+            Clear-Progress-Line
+            Write-Ok (T 'ok_found_strat' @((Get-StrategyLabel ([pscustomobject]@{ strategy = $best.Index; ttl = $best.Ttl }))))
+            return [pscustomobject]@{ Index = $best.Index; Safe = $best.Index; Ttl = $best.Ttl; SafeTtl = $best.Ttl; Spare = $spare }
+        }
+        if (Test-BetterResult $res $best -1 -1) { $best.Spare = $spare }
+    }
+
     Clear-Progress-Line
-    return [pscustomobject]@{ Index = -1; Safe = $best.Index; Ttl = 0; SafeTtl = $best.Ttl }
+    return [pscustomobject]@{ Index = -1; Safe = $best.Index; Ttl = 0; SafeTtl = $best.Ttl; Spare = $best.Spare }
 }
 
 # ---------------------------------------------------------------- panel actions
@@ -869,6 +929,8 @@ function Invoke-Install {
             } else {
                 throw (T 'err_breaks_net')
             }
+            $state.autoExclude = @($found.Spare | Where-Object { $_ })
+            if ($state.autoExclude.Count -gt 0) { Write-Info (T 'inst_info_spared' @($state.autoExclude.Count)) }
         }
         $state.strategy = $chosen
         $state.ttl = $chosenTtl
@@ -888,7 +950,7 @@ function Invoke-Install {
 
     Write-Step (T 'inst_step4')
     Clear-DnsClientCache -ErrorAction SilentlyContinue
-    Show-AccessSummary (Invoke-Probe (Get-ProbeHosts $state))
+    Show-AccessSummary (Invoke-Probe (Get-ProbeHosts $state)) -Manual:$state.manualStrategy
 
     Write-Host ''
     Write-Host ("  " + (T 'inst_done' @($sw.Elapsed.TotalSeconds))) -ForegroundColor Green
@@ -990,10 +1052,13 @@ function Invoke-ManualWindow {
     }
 }
 
-function Show-AccessSummary($Results) {
+# -Manual: the preset was picked by hand, so [1] would keep it; the hint points to Automatic.
+function Show-AccessSummary($Results, [switch]$Manual) {
     $failed = @($Results | Where-Object { -not $_.Tls })
     if ($failed.Count -eq 0) {
         Write-Ok (T 'acc_ok' @((Get-Average ($Results | ForEach-Object { $_.TcpMs + $_.TlsMs }))))
+    } elseif ($Manual) {
+        Write-Bad (T 'acc_bad_manual' @($failed.Count, @($Results).Count))
     } else {
         Write-Bad (T 'acc_bad' @($failed.Count, @($Results).Count))
     }
@@ -1063,7 +1128,7 @@ function Invoke-Diagnostics {
             $cms = Get-Average ($control | Where-Object { $_.Tls } | ForEach-Object { $_.TcpMs + $_.TlsMs })
             Write-Ok (T 'diag_https_ok' @($cms)); $report.Add((T 'rep_https_ok' @($cms)))
         }
-        Show-AccessSummary $blocked
+        Show-AccessSummary $blocked -Manual:$state.manualStrategy
         $okCount = @($blocked | Where-Object { $_.Tls }).Count
         $report.Add((T 'rep_probes' @($okCount, @($blocked).Count)))
         $dpiHits = @($blocked | Where-Object { $_.Tcp -and -not $_.Tls }).Count

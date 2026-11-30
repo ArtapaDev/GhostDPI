@@ -38,10 +38,23 @@ function Initialize-Probe { }
 function Write-Progress-Line([string]$Text) { }
 function Clear-Progress-Line { }
 function Write-Ok([string]$Text) { }
+function Get-PlanFail([string]$Key) {
+    if ($script:Plan.ContainsKey($Key)) { return $script:Plan[$Key] }
+    return $script:DefaultFail
+}
 function Invoke-Probe([string[]]$Hosts, [string[]]$Ips = $null, [int]$TimeoutMs = 0) {
     if ($Ips) { return @($Hosts | ForEach-Object { [pscustomobject]@{ Host = $_; Tls = $true } }) }
-    $fail = if ($script:Plan.ContainsKey($script:CurrentArgs)) { $script:Plan[$script:CurrentArgs] } else { $script:DefaultFail }
-    return @($Hosts | ForEach-Object { [pscustomobject]@{ Host = $_; Tls = -not ($fail -contains $_) } })
+    # With an exclude file the engine leaves those sites alone: they do as they did under Direct.
+    $key = $script:CurrentArgs; $spared = @()
+    if ($key -match '^(.*?)\s*--exclude-file\s+"?([^"]+)"?$') { $key = $Matches[1]; $spared = @(Get-Content -LiteralPath $Matches[2]) }
+    $fail = Get-PlanFail $key
+    $directFail = Get-PlanFail '--no-tls --no-http'
+    return @($Hosts | ForEach-Object {
+        $h = $_
+        $alone = @($spared | Where-Object { $_ -and ($h -eq $_ -or $h.EndsWith(".$_")) }).Count -gt 0
+        $f = if ($alone) { $directFail } else { $fail }
+        [pscustomobject]@{ Host = $h; Tls = -not ($f -contains $h) }
+    })
 }
 
 $priority = @('discord.com', 'gateway.discord.gg', 'cdn.discordapp.com', 'www.roblox.com', 'tr.rbxcdn.com')
@@ -62,11 +75,11 @@ function Run([hashtable]$Plan, [string[]]$DefaultFail, $State) {
 }
 Initialize-Language 'en'
 
-# 1. The friend's line: Light opens all but the image server, Balanced also misses the gateway.
+# 1. No preset opens all, and nothing opens untouched: Light opens the most, so it is installed.
 $r = Run @{ $light = @($cdn); $balanced = @($cdn, 'gateway.discord.gg') } $priority (New-TestState 2)
-Check 'friend: nothing opens all' $r.Index -1
-Check 'friend: Light opens more Discord/Roblox, so it is installed' "$($r.Safe)/$($r.SafeTtl)" '1/0'
-Check 'friend: every preset and 10 TTL runs tried' $script:Tried.Count 18
+Check 'nothing opens all' $r.Index -1
+Check 'Light opens more built-in sites, so it is installed' "$($r.Safe)/$($r.SafeTtl)/$(@($r.Spare).Count)" '1/0/0'
+Check 'every preset and 12 TTL runs tried' $script:Tried.Count 20
 
 # 2. A tie: Balanced keeps it, even after the saved preset (Strong) and Direct.
 $r = Run @{ $light = @($cdn); $balanced = @($cdn); $strong = @($cdn) } $priority (New-TestState 2)
@@ -75,17 +88,39 @@ Check 'tie: Balanced wins' "$($r.Safe)/$($r.SafeTtl)" '0/0'
 # 3. Light with TTL 8 opens everything: installed at once with its TTL.
 $r = Run @{ $light = @($cdn); '--fake-ttl 8' = @() } $priority (New-TestState 0)
 Check 'Light TTL 8 opens all' "$($r.Index)/$($r.Ttl)" '1/8'
-Check 'Balanced TTLs come before Light TTLs' ($script:Tried -contains '--fake-badsum --fake-badseq --fake-ttl 8') True
+Check 'the first TTL run is Short TTL with TTL 4' $script:Tried[8] '--split 0 --fake-ttl 4'
+Check 'Short TTL is not measured twice at its own TTL 3' @($script:Tried | Where-Object { $_ -eq '--split 0 --fake-ttl 3' }).Count 1
+
+# Turk Telekom (2026-11-30): four built-in sites are blocked, the image server is not, and the
+# presets that split the request break it.
+$tt = @{ $direct = @('discord.com', 'gateway.discord.gg', 'cdn.discordapp.com', 'www.roblox.com') }
+
+# 3a. Short TTL with TTL 4 (a decoy, then the request whole) opens everything: found first.
+$plan = $tt.Clone(); $plan['--split 0 --fake-ttl 4'] = @()
+$r = Run $plan @($cdn) (New-TestState 0)
+Check 'TT: Short TTL with TTL 4 opens all' "$($r.Index)/$($r.Ttl)/$(@($r.Spare).Count)" '6/4/0'
+Check 'TT: found on the 9th run' $script:Tried.Count 9
+
+# 3b. Nothing opens all: the image server, open untouched, is left alone and the preset passes.
+$r = Run $tt.Clone() @($cdn) (New-TestState 0)
+Check 'TT: Balanced with the image server left alone' "$($r.Index)/$($r.Ttl)/$($r.Spare -join ',')" '0/0/rbxcdn.com'
+Check 'TT: one more run with the exclude file' ($script:Tried[-1] -like '--fake-badsum --fake-badseq --fake-ttl 5 --exclude-file *') True
+Check 'TT: 20 runs and the one with the exclude file' $script:Tried.Count 21
+
+# 3c. A site that fails untouched too (blocked) is never left alone.
+$plan = $tt.Clone(); $plan[$direct] = $priority
+$r = Run $plan @($cdn) (New-TestState 0)
+Check 'blocked site: not left alone' "$($r.Index)/$($r.Safe)/$(@($r.Spare).Count)" '-1/0/0'
 
 # 4. Nothing blocked: Direct, as before.
 $r = Run @{} @() (New-TestState 0)
 Check 'nothing blocked: Direct' $r.Index 7
 Check 'nothing blocked: one run' $script:Tried.Count 1
 
-# 5. Discord and Roblox before the user's own sites.
+# 5. Built-in sites before the user's own sites.
 $st = New-TestState 0 @('example.org')
 $r = Run @{ $strong = @('example.org'); $light = @($cdn); $balanced = @($cdn, 'example.org') } ($priority + 'example.org') $st
-Check 'priority: Strong opens every Discord/Roblox address' "$($r.Safe)/$($r.SafeTtl)" '2/0'
+Check 'priority: Strong opens every built-in site' "$($r.Safe)/$($r.SafeTtl)" '2/0'
 
 # 6. Direct ties with Balanced: Balanced, the default.
 $r = Run @{} @($cdn) (New-TestState 0)
@@ -96,14 +131,24 @@ $r = Run @{ $strong = $controls; $light = @($cdn) } $priority (New-TestState 0)
 Check 'no internet: never chosen' "$($r.Safe)/$($r.SafeTtl)" '1/0'
 
 # 8. A Light TTL that only opens more than the rest (no full pass) is the fallback with its TTL.
-$r = Run @{ $light = @($cdn, 'gateway.discord.gg'); '--fake-ttl 7' = @($cdn) } $priority (New-TestState 0)
-Check 'fallback keeps its TTL' "$($r.Safe)/$($r.SafeTtl)" '1/7'
+$r = Run @{ $light = @($cdn, 'gateway.discord.gg'); '--fake-ttl 6' = @($cdn) } $priority (New-TestState 0)
+Check 'fallback keeps its TTL' "$($r.Safe)/$($r.SafeTtl)" '1/6'
+
+# ---- what the engine leaves alone
+$st = New-TestState 1; $st | Add-Member autoExclude @('rbxcdn.com')
+Check 'all mode: measured sites left alone' ((Get-ExcludeList $st) -join ',') 'rbxcdn.com'
+Check 'all mode: engine gets the exclude file' ((Get-EngineArgs 1 $st -DataDir 'C:\d') -like '*--exclude-file C:\d\exclude.txt') True
+$st.listMode = 'exclude'; $st.exclude = @('bank.example')
+Check 'exclude mode: the user list and the measured sites' ((Get-ExcludeList $st) -join ',') 'bank.example,rbxcdn.com'
+$st.listMode = 'include'; $st.include = @('discord.com')
+Check 'include mode: only the include list' "$(@(Get-ExcludeList $st).Count) $((Get-EngineArgs 1 $st -DataDir 'C:\d') -like '*--include-file*' -and (Get-EngineArgs 1 $st -DataDir 'C:\d') -notlike '*--exclude-file*')" '0 True'
+Check 'a state without the field adds no list' ((Get-EngineArgs 1 (New-TestState 1) -DataDir 'C:\d') -like '*-file*') False
 
 # ---- manual preset: Install / Repair keeps it and does not measure
 $script:Installed = $null
 $handState = [pscustomobject]@{ version = '1.5.0'; lang = 'en'; strategy = 2; manualStrategy = $true; ttl = 0; dns = $true
                              dnsProfile = 'cloudflare'; quic = $true; listMode = 'all'; exclude = @(); include = @()
-                             sites = @(); consent = 'install' }
+                             sites = @(); autoExclude = @(); consent = 'install' }
 function Get-State { return $handState }
 function Find-WorkingStrategy($State) { throw 'measured a hand-picked preset' }
 function Stop-Engine { }
@@ -113,7 +158,7 @@ function Sync-HostlistFiles($State, [string]$DataDir) { }
 function Install-EngineService([string]$EngineArgs) { $script:Installed = $EngineArgs }
 function Save-State($State, [string]$Path = $null) { $script:Saved = $State }
 function Remove-OldEngineFiles { }
-function Show-AccessSummary($Results) { }
+function Show-AccessSummary($Results, [switch]$Manual) { $script:SummaryManual = [bool]$Manual }
 function Read-YesNo([string]$Question) { return $false }
 function Write-Step([string]$Text) { $script:Steps += @($Text) }
 function Write-Info([string]$Text) { $script:Infos += @($Text) }
@@ -125,6 +170,8 @@ Check 'manual: kept, not measured' ($script:Installed -like '--split-sni --fake-
 Check 'manual: step says so' ($script:Steps -contains (T 'inst_step2_manual' @('Strong'))) True
 Check 'manual: tells how to measure again' ($script:Infos -contains (T 'inst_info_manual')) True
 Check 'manual: still manual after repair' $script:Saved.manualStrategy True
+Check 'manual: a failed check points to Automatic, not [1]' $script:SummaryManual True
+Check 'manual: the failure text names Automatic' ((T 'acc_bad_manual' @(5, 5)) -like '*[0]*') True
 
 # ---- automatic: a partial result names the preset with its TTL and installs both
 $handState.manualStrategy = $false
@@ -134,6 +181,15 @@ Invoke-Install *> $null
 Check 'partial: warning names Light (TTL 7)' $script:Warned (T 'inst_warn_partial' @('Light (TTL 7)'))
 Check 'partial: installs Light with TTL 7' ($script:Installed -like '--fake-ttl 7*') True
 Check 'partial: saved as automatic' "$($script:Saved.strategy)/$($script:Saved.ttl)/$($script:Saved.manualStrategy)" '1/7/False'
+Check 'partial: nothing left alone' "$(@($script:Saved.autoExclude).Count) $($script:SummaryManual)" '0 False'
+
+# ---- automatic: sites measuring left alone are saved and given to the service
+function Find-WorkingStrategy($State) { return [pscustomobject]@{ Index = 0; Safe = 0; Ttl = 0; SafeTtl = 0; Spare = @('rbxcdn.com') } }
+$script:Infos = @()
+Invoke-Install *> $null
+Check 'spared: saved' ($script:Saved.autoExclude -join ',') 'rbxcdn.com'
+Check 'spared: the service gets the exclude file' ($script:Installed -like '*--exclude-file*exclude.txt*') True
+Check 'spared: the panel says so' ($script:Infos -contains (T 'inst_info_spared' @(1))) True
 
 # ---- labels and formatting
 $picked = New-TestState 2; $picked.manualStrategy = $true
@@ -155,6 +211,10 @@ Check 'state: manual read' (Get-State).manualStrategy True
 Check 'state: 1.5.0 file is automatic' (Get-State).manualStrategy False
 '{"strategy":1,"manualStrategy":"no"}' | Set-Content -LiteralPath $tmp -Encoding UTF8
 Check 'state: junk is automatic' (Get-State).manualStrategy False
+'{"strategy":1,"autoExclude":["rbxcdn.com","",null,"rbxcdn.com"]}' | Set-Content -LiteralPath $tmp -Encoding UTF8
+Check 'state: spared sites read and cleaned' ((Get-State).autoExclude -join ',') 'rbxcdn.com'
+'{"strategy":1}' | Set-Content -LiteralPath $tmp -Encoding UTF8
+Check 'state: 1.5.1 file spares nothing' @((Get-State).autoExclude).Count 0
 Remove-Item -LiteralPath $tmp -Force
 
 Write-Host ''

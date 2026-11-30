@@ -61,13 +61,14 @@
     "prog_measuring": "Testing preset {0}/{1}...",
     "prog_ttl": "Testing packet lifetime (TTL {0}) ({1}/{2})...",
     "ok_found_strat": "Working preset found: {0}.",
-    "ok_found_ttl": "Working preset found: {0} (TTL {1}).",
+    "prog_spare": "Measuring again with the sites that open untouched left alone...",
 
     "inst_step1": "1/4  Verifying and copying files...",
     "inst_verified": "Verified: {0}",
     "inst_step2": "2/4  Measuring the best preset...",
     "inst_step2_manual": "2/4  Keeping the preset you picked: {0}.",
     "inst_info_manual": "To measure the best preset again, open [6] Advanced, choose [4] Preset, then [0] Automatic.",
+    "inst_info_spared": "{0} test site(s) open on this connection without GhostDPI, so GhostDPI leaves them alone.",
     "inst_warn_partial": "No preset opened every probe site; installing the one that opened the most: {0}.",
     "inst_info_other_vpn": "Close any other DPI tool or VPN and try again.",
     "inst_info_direct": "Nothing is blocked on this connection, so GhostDPI leaves your HTTPS connections untouched and only encrypts DNS. If sites get blocked later, run Install / Repair again.",
@@ -118,6 +119,7 @@
 
     "acc_ok": "Access to blocked sites works cleanly (average {0} ms).",
     "acc_bad": "{0} / {1} sites are unreachable. Try [1] to repair.",
+    "acc_bad_manual": "{0} / {1} sites are unreachable with the preset you picked. Open [6] Advanced, choose [4] Preset, then [0] Automatic, and press [1] to measure again.",
 
     "diag_title": "{0} {1} | Network Diagnostics",
     "diag_rep_hdr": "GhostDPI {0} | Network Diagnostics Report ({1})",
@@ -415,13 +417,14 @@
     "prog_measuring": "Ayar {0}/{1} ölçülüyor...",
     "prog_ttl": "Paket ömrü (TTL {0}) deneniyor ({1}/{2})...",
     "ok_found_strat": "Çalışan ayar bulundu: {0}.",
-    "ok_found_ttl": "Çalışan ayar bulundu: {0} (TTL {1}).",
+    "prog_spare": "Değiştirilmeden açılan siteler ayrı tutularak yeniden ölçülüyor...",
 
     "inst_step1": "1/4  Dosyalar doğrulanıyor ve kuruluyor...",
     "inst_verified": "Doğrulandı: {0}",
     "inst_step2": "2/4  En uygun ayar ölçülüyor...",
     "inst_step2_manual": "2/4  Elle seçtiğiniz ayar korunuyor: {0}.",
     "inst_info_manual": "En uygun ayarı yeniden ölçmek için [6] Gelişmiş menüsünde [4] Ayar'ı, ardından [0] Otomatik'i seçin.",
+    "inst_info_spared": "Bu bağlantıda {0} test sitesi GhostDPI olmadan da açılıyor; GhostDPI onlara dokunmuyor.",
     "inst_warn_partial": "Her site için çalışan bir ayar bulunamadı; en çok siteyi açan ayar kuruluyor: {0}.",
     "inst_info_other_vpn": "Başka bir DPI ya da VPN programı açıksa kapatıp yeniden deneyin.",
     "inst_info_direct": "Bu bağlantıda engel yok; GhostDPI HTTPS bağlantılarınıza dokunmuyor, yalnızca DNS'i şifreliyor. İleride siteler engellenirse Kur / Onar'ı yeniden çalıştırın.",
@@ -472,6 +475,7 @@
 
     "acc_ok": "Engellenen sitelere erişim sorunsuz (ortalama {0} ms).",
     "acc_bad": "{0} / {1} siteye erişilemiyor. [1] ile onarmayı deneyin.",
+    "acc_bad_manual": "Elle seçtiğiniz ayarla {0} / {1} siteye erişilemiyor. [6] Gelişmiş menüsünde [4] Ayar'ı, ardından [0] Otomatik'i seçin ve [1] ile yeniden ölçün.",
 
     "diag_title": "{0} {1} | Ağ Teşhisi",
     "diag_rep_hdr": "GhostDPI {0} | Ağ Teşhis Raporu ({1})",
