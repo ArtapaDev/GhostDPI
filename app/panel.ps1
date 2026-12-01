@@ -61,7 +61,7 @@ $HostsFile   = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $ProbeTimeoutMs = 4000
 
 # GitHub repository ("owner/repo") for manual update checks.
-$UpdateRepo = 'ArtapaDev/GhostDPI'
+$UpdateRepo = 'artapa-labs/GhostDPI'
 
 # SHA-256 of the files in bin/, written by scripts/build.ps1. A file that does not match is never run.
 # BEGIN ENGINE HASHES

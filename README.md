@@ -17,7 +17,7 @@ and ping stay unchanged. It uses about 9–10 MB of memory and almost no CPU.
 
 ### Setup program (recommended)
 1. Download `GhostDPI-Setup-<version>.exe` from the
-   [latest release](https://github.com/ArtapaDev/GhostDPI/releases/latest) and run it.
+   [latest release](https://github.com/artapa-labs/GhostDPI/releases/latest) and run it.
 2. Optionally tick **Create a desktop shortcut**, then finish the wizard. GhostDPI goes to
    `C:\Program Files\GhostDPI`, with shortcuts in the Start menu and an entry in Windows'
    installed apps.
