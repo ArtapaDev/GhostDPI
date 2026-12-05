@@ -58,12 +58,12 @@ The control panel, manual runner and system tray default to **English**, automat
 
 | Key | Item | What it does |
 |---|---|---|
-| 1 | Install / Repair | First checks whether anything is blocked: if not, picks **Direct (DNS only)** and leaves your HTTPS connections untouched; otherwise measures which preset works (including automatic TTL tuning if needed). If no preset opens every test site, it installs the one that opens the most built-in test sites, **Balanced** on a tie, and leaves alone a test site that opens without GhostDPI but not with that preset. A test site that your hosts file sends to a fixed address is left out of the measurement, and the panel says so if that address does not answer. A preset you picked under Advanced is kept. Then installs the Windows service. |
+| 1 | Install / Repair | First lets you pick your encrypted DNS priority (Speed with live local CDN measurement, Speed + Privacy, Security, or Maximum Privacy, with an explicit AdGuard ad-blocking option). Then checks whether anything is blocked: if not, picks **Direct (DNS only)** and leaves your HTTPS and QUIC connections untouched; otherwise measures which preset works (including automatic TTL tuning if needed). Leaves alone a test site that opens without GhostDPI, ignores hosts-file pins (naming any dead pin), explains and offers to fix reachable access errors, and optionally checks Windows network settings (DoH bypass, TCP Auto-Tuning, RSS, Ethernet power saving). A preset you picked under Advanced is kept. |
 | 2 | Manual Run | Opens a separate console window without installing; closing that window stops GhostDPI. |
-| 3 | Diagnostics | Checks ping, packet loss, IPv6, DNS, HTTPS, blocked sites, clock, proxy, VPN, other DPI tools and GhostDPI; copies an anonymized report to the clipboard. |
-| 4 | Site Test | Tests whether a domain opens and diagnoses DNS blocks, DPI blocks, certificate interception, or IP blocks. |
+| 3 | Diagnostics | Checks ping, packet loss, IPv6, DNS, Windows DoH bypass, HTTPS, blocked sites, clock, proxy, VPN, other DPI tools and GhostDPI; offers opt-in automatic fixes and copies an anonymized report to the clipboard. |
+| 4 | Site Test | Tests whether a domain opens and diagnoses DNS blocks, DPI blocks, handshake timeouts, certificate interception, or IP blocks. |
 | 5 | Stop / Start | Temporarily stops or starts the installed Windows service. |
-| 6 | Advanced | DNS protection, DNS profile (Cloudflare by default, Standard, Ad-blocking via AdGuard, Google, Quad9), QUIC filter, preset selection (**Automatic** lets Install / Repair measure again), site exclude/include lists, language, system tray, shortcuts and service log. |
+| 6 | Advanced | DNS protection, DNS profile (live speed test, Google, Cloudflare, Cloudflare Security, Quad9, DNS.SB, AdGuard Ad-blocking, AdGuard Unfiltered, Standard), QUIC filter, preset selection (**Automatic** lets Install / Repair measure again), site exclude/include lists, language, system tray, shortcuts and service log. |
 | 7 | Check Updates | Checks GitHub for a newer GhostDPI release and, on an installed copy, offers to download and install it with your settings kept. |
 | 8 | Uninstall | Removes the Windows service, Program Files copy and shortcuts completely (through Windows' uninstaller when the setup program installed GhostDPI). |
 
@@ -72,9 +72,8 @@ launching any application.
 
 ## How it works
 - **No block, no changes:** Install / Repair first measures with the **Direct (DNS only)**
-  preset. If every test site opens that way, GhostDPI leaves HTTPS and HTTP connections
-  untouched and only answers DNS over HTTPS (the QUIC filter keeps its own setting). Run
-  Install / Repair again if sites get blocked later.
+  preset. If every test site opens that way, GhostDPI leaves HTTPS, HTTP and QUIC connections
+  untouched and only answers DNS over HTTPS. Run Install / Repair again if sites get blocked later.
 - **DPI blocks:** the engine splits the first packet of each TLS/HTTP connection after
   randomized decoy packets that the destination server discards, preventing inline filters from
   reading the target hostname. You can exclude specific domains (banking, anti-cheat) or limit
@@ -88,12 +87,15 @@ launching any application.
 - **Decoys stay short of the server:** when a preset gives decoys a short TTL, the engine reads
   the server's distance from the TTL of its SYN-ACK and makes the decoys expire a few routers
   before the server. A server one router away gets no decoy.
-- **DNS blocks:** public lookups are answered over encrypted DNS-over-HTTPS by IP (`cloudflare`
-  by default: 1.1.1.1 / 1.0.0.1; `standard`: Cloudflare/Google/Quad9; `adblock`: AdGuard DNS;
-  or Google, Quad9). Local/LAN names and Tailscale MagicDNS stay on the local resolver, and
-  unreachable DoH falls back cleanly.
-- **QUIC:** only QUIC Initial packets (UDP 443, RFC 9000 Long Header ≥ 1200 B) are dropped
-  inside the kernel driver so browsers fall back to TCP without affecting other UDP 443 apps.
+- **DNS blocks:** public lookups are answered over persistent HTTP/2 DNS-over-HTTPS by IP with a
+  local TTL cache and in-flight query coalescing (`cloudflare` by default: 1.1.1.1 / 1.0.0.1;
+  `google`; `cloudflare-sec`; `quad9`; `dnssb`; `adblock`: AdGuard Ad-blocking;
+  `adguard-unfiltered`; or `standard`). Local/LAN names and Tailscale MagicDNS stay on the local
+  resolver, oversized replies return RFC-compliant `TC=1` truncation, and unreachable DoH falls
+  back cleanly.
+- **QUIC:** only QUIC v1/v2 Initial packets (UDP 443, RFC 9000/9369 Long Header ≥ 1200 B) are
+  dropped inside the kernel driver while TLS desync is active so browsers fall back to TCP without
+  affecting other UDP 443 apps; disabled automatically in Direct mode.
 - **Safety:** installs to `C:\Program Files\GhostDPI` (administrators only) and verifies SHA-256
   fingerprints before every install, service start and manual launch. Rolls back to the previous
   service if setup fails.
@@ -149,7 +151,7 @@ GhostDPI/
 ## Building and packaging
 Install Visual Studio C++ Build Tools (x64) and Inno Setup 7, then run:
 - `scripts\build.ps1` — compiles `bin\ghostdpi-engine.exe` (`/W4 /sdl /guard:cf`), runs its
-  41-check self-test and updates the SHA-256 fingerprints in `app\panel.ps1`.
+  64-check self-test and updates the SHA-256 fingerprints in `app\panel.ps1`.
 - `scripts\package.ps1` — verifies all hashes and encoding, then creates a clean, shareable
   `dist\GhostDPI-<version>-win64.zip` archive, the `dist\GhostDPI-Setup-<version>.exe` setup
   program (`scripts\setup.iss`) and a `.sha256` file for each.
