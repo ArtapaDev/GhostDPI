@@ -106,7 +106,8 @@ static void usage(void)
         "  --no-http             leave plain HTTP alone\n"
         "  --no-quic-block       let QUIC through\n"
         "  --no-dns              leave DNS alone (default: answer it over DNS-over-HTTPS)\n"
-        "  --dns-profile NAME    DoH profile: cloudflare (default), standard, adblock, google, quad9\n"
+        "  --dns-profile NAME    DoH profile: cloudflare (default), cloudflare-sec, google, quad9,\n"
+        "                        dnssb, adblock, adguard-unfiltered, standard\n"
         "  --exclude-file PATH   skip DPI desync for domains listed in PATH\n"
         "  --include-file PATH   apply DPI desync only to domains listed in PATH\n"
         "  --log-file PATH       write lifecycle and error events to PATH (max 32 KB)\n"
@@ -160,25 +161,41 @@ static void set_status(DWORD state, DWORD exit_code)
 {
     g_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     g_status.dwCurrentState = state;
-    g_status.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
+    g_status.dwControlsAccepted = state == SERVICE_RUNNING
+        ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT
+        : 0;
     g_status.dwWin32ExitCode = exit_code;
     g_status.dwWaitHint = state == SERVICE_RUNNING || state == SERVICE_STOPPED ? 0 : 5000;
     SetServiceStatus(g_status_handle, &g_status);
 }
 
-static void WINAPI service_control(DWORD control)
+static DWORD WINAPI service_control(DWORD control, DWORD event_type, LPVOID event_data, LPVOID context)
 {
+    (void)event_data;
+    (void)context;
     if (control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN) {
         set_status(SERVICE_STOP_PENDING, NO_ERROR);
         engine_stop();
+        return NO_ERROR;
     }
+    if (control == SERVICE_CONTROL_POWEREVENT &&
+        (event_type == PBT_APMRESUMEAUTOMATIC || event_type == PBT_APMRESUMESUSPEND)) {
+        log_event("system resumed: resetting network state\n");
+        engine_on_resume();
+        if (g_opts.dns)
+            dns_reset_connections();
+        return NO_ERROR;
+    }
+    if (control == SERVICE_CONTROL_INTERROGATE)
+        return NO_ERROR;
+    return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
 static void WINAPI service_main(DWORD argc, LPWSTR *argv)
 {
     int rc;
     (void)argc; (void)argv;
-    g_status_handle = RegisterServiceCtrlHandlerW(GHOSTDPI_SERVICE, service_control);
+    g_status_handle = RegisterServiceCtrlHandlerExW(GHOSTDPI_SERVICE, service_control, NULL);
     if (!g_status_handle)
         return;
     set_status(SERVICE_RUNNING, NO_ERROR);

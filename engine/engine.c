@@ -27,6 +27,7 @@
 static HANDLE g_main = INVALID_HANDLE_VALUE;
 static HANDLE g_quic = INVALID_HANDLE_VALUE;
 static volatile LONG g_stop;
+static volatile LONG g_resumed;
 hostlist g_exclude;
 hostlist g_include;
 
@@ -52,11 +53,22 @@ static int lists_allow(const char *name, size_t len)
     return 1;
 }
 
+int engine_quic_active(void)
+{
+    /* Blocking QUIC only makes sense when TLS desync is active (to fall back to TCP 443). */
+    return g_opts.block_quic && g_opts.tls;
+}
+
 const char *engine_quic_filter(void)
 {
-    /* RFC 9000: QUIC v1/v2 Initial packets use Long Header (first byte >= 0xC0) and >= 1200 B. */
-    return "outbound and !loopback and udp.DstPort == 443 and "
-           "udp.PayloadLength >= 1200 and udp.Payload[0] >= 192";
+    /* RFC 9000 (v1 Initial: 0xC0..0xCF, version 0x00000001) and RFC 9369 (v2 Initial:
+     * 0xD0..0xDF, version 0x6b3343cf), >= 1200 B. Non-QUIC UDP 443 traffic stays untouched. */
+    return "outbound and !loopback and !impostor and udp.DstPort == 443 and "
+           "udp.PayloadLength >= 1200 and ("
+           "(udp.Payload[0] >= 192 and udp.Payload[0] <= 207 and "
+           "udp.Payload[1] == 0 and udp.Payload[2] == 0 and udp.Payload[3] == 0 and udp.Payload[4] == 1) or "
+           "(udp.Payload[0] >= 208 and udp.Payload[0] <= 223 and "
+           "udp.Payload[1] == 107 and udp.Payload[2] == 51 and udp.Payload[3] == 67 and udp.Payload[4] == 207))";
 }
 
 static void filter_add(char *buf, size_t cap, const char *clause, const char **sep)
@@ -75,7 +87,7 @@ const char *engine_filter(void)
 
     if (g_opts.tls)
         filter_add(out, sizeof out, "(tcp.DstPort == 443 and tcp.PayloadLength > 5 and "
-                   "tcp.Payload[0] == 22 and tcp.Payload[5] == 1)", &sep);
+                   "tcp.Payload[0] == 22 and tcp.Payload[1] == 3 and tcp.Payload[5] == 1)", &sep);
     if (need_name)                             /* the rest of a ClientHello: short, no record start */
         filter_add(out, sizeof out, "(tcp.DstPort == 443 and !tcp.Syn and tcp.PayloadLength > 0 and "
                    "tcp.PayloadLength < 1200 and (tcp.Payload[0] < 20 or tcp.Payload[0] > 23 or "
@@ -88,7 +100,7 @@ const char *engine_filter(void)
         filter_add(out, sizeof out, "(udp.DstPort == 53 and udp.PayloadLength > 12)", &sep);
 
     sep = "";
-    strcpy_s(g_filter, sizeof g_filter, "!loopback and (");
+    strcpy_s(g_filter, sizeof g_filter, "!loopback and !impostor and (");
     if (out[0]) {
         filter_add(g_filter, sizeof g_filter, "(outbound and (", &sep);
         strcat_s(g_filter, sizeof g_filter, out);
@@ -130,8 +142,9 @@ static UINT flow_slot(const flow_key *k, UINT slots)
     return h % slots;
 }
 
-#define HOP_SLOTS 256
-static struct { flow_key k; int hops; int used; } g_hops[HOP_SLOTS];
+#define HOP_SLOTS 1024
+static UINT8 g_hops_used[HOP_SLOTS];           /* separate bitmap keeps g_hops pages uncommitted */
+static struct { flow_key k; int hops; } g_hops[HOP_SLOTS];
 
 /* Routers between us and a server, from the TTL its SYN-ACK arrived with: servers start at 64,
  * 128 or 255. */
@@ -140,30 +153,36 @@ static void hops_learn(const flow_key *k, UINT8 ttl)
     UINT s = flow_slot(k, HOP_SLOTS);
     g_hops[s].k = *k;
     g_hops[s].hops = (ttl <= 64 ? 64 : ttl <= 128 ? 128 : 255) - ttl;
-    g_hops[s].used = 1;
+    g_hops_used[s] = 1;
 }
 
 static int hops_find(const flow_key *k)
 {
     UINT s = flow_slot(k, HOP_SLOTS);
-    return g_hops[s].used && memcmp(&g_hops[s].k, k, sizeof *k) == 0 ? g_hops[s].hops : -1;
+    return g_hops_used[s] && memcmp(&g_hops[s].k, k, sizeof *k) == 0 ? g_hops[s].hops : -1;
 }
 
 /* A ClientHello whose name lies beyond its first segment. */
 #define PENDING_SLOTS 16
 #define PENDING_MS    250
+#define MAX_SPLIT_MTU 1460
 typedef struct {
     int used;
     flow_key k;
+    UINT32 first_seq;                          /* sequence number of the first segment */
     UINT32 next_seq;                           /* where its next segment starts */
     UINT have, total;                          /* bytes seen so far, size of the whole record */
     ULONGLONG since;
     UINT held_len;                             /* first segment kept back for the site lists */
     WINDIVERT_ADDRESS held_addr;
-    UINT8 held[1600];
+    UINT8 held[2048];
     UINT8 hello[4096];
 } pending_hello;
 static pending_hello g_pending[PENDING_SLOTS];
+static UINT g_pending_count;
+static UINT16 g_id_seq;
+static LONG g_send_fails;
+static ULONGLONG g_send_log_ms;
 
 /* Copies the IP/TCP headers of `pkt` in front of `payload` and fixes lengths, sequence and
  * TTL. Checksums are left to the caller. Returns the new length, or 0 if it does not fit. */
@@ -222,7 +241,7 @@ int decoy_ttl(int configured, int hops)
 
 static void send_segment(emit_fn emit, const UINT8 *pkt, UINT hdr_len, UINT tcp_off,
                          const WINDIVERT_ADDRESS *addr, const UINT8 *payload, UINT plen,
-                         UINT32 seq_off, int ttl, int badsum, int badseq)
+                         UINT32 seq_off, int ttl, int badsum, int badseq, int clear_psh)
 {
     static UINT8 buf[WINDIVERT_MTU_MAX];       /* the packet loop runs on one thread */
     WINDIVERT_ADDRESS a = *addr;
@@ -230,10 +249,33 @@ static void send_segment(emit_fn emit, const UINT8 *pkt, UINT hdr_len, UINT tcp_
 
     if (len == 0)
         return;
+    if ((buf[0] >> 4) == 4) {
+        PWINDIVERT_IPHDR ip = (PWINDIVERT_IPHDR)buf;
+        ip->Id = bswap16((UINT16)(bswap16(ip->Id) + (++g_id_seq)));
+    }
+    if (clear_psh)
+        ((PWINDIVERT_TCPHDR)(buf + tcp_off))->Psh = 0;
     WinDivertHelperCalcChecksums(buf, len, &a, 0);
     if (badsum)
         break_checksum((PWINDIVERT_TCPHDR)(buf + tcp_off));
     emit(buf, len, &a);
+}
+
+/* Emits `payload` in MTU-safe segments (handles LSO super-packets whose length exceeds 1460 B). */
+static void send_chunked(emit_fn emit, const UINT8 *pkt, UINT hdr, UINT tcp_off,
+                         const WINDIVERT_ADDRESS *addr, const UINT8 *payload, UINT plen,
+                         UINT32 seq_off)
+{
+    UINT max_seg = hdr < MAX_SPLIT_MTU ? MAX_SPLIT_MTU - hdr : 1200;
+    UINT off = 0;
+
+    while (off < plen) {
+        UINT rem = plen - off;
+        UINT chunk = rem > max_seg ? max_seg : rem;
+        send_segment(emit, pkt, hdr, tcp_off, addr, payload + off, chunk, seq_off + off,
+                     0, 0, 0, rem > chunk);
+        off += chunk;
+    }
 }
 
 /* Sends the payload of `pkt` cut at `pos`, in the configured order (whole when `pos` is not
@@ -246,11 +288,11 @@ static void send_split(emit_fn emit, const UINT8 *pkt, UINT len, const WINDIVERT
         return;
     }
     if (g_opts.reverse) {
-        send_segment(emit, pkt, hdr, tcp_off, addr, payload + pos, dlen - pos, pos, 0, 0, 0);
-        send_segment(emit, pkt, hdr, tcp_off, addr, payload, pos, 0, 0, 0, 0);
+        send_chunked(emit, pkt, hdr, tcp_off, addr, payload + pos, dlen - pos, pos);
+        send_chunked(emit, pkt, hdr, tcp_off, addr, payload, pos, 0);
     } else {
-        send_segment(emit, pkt, hdr, tcp_off, addr, payload, pos, 0, 0, 0, 0);
-        send_segment(emit, pkt, hdr, tcp_off, addr, payload + pos, dlen - pos, pos, 0, 0, 0);
+        send_chunked(emit, pkt, hdr, tcp_off, addr, payload, pos, 0);
+        send_chunked(emit, pkt, hdr, tcp_off, addr, payload + pos, dlen - pos, pos);
     }
 }
 
@@ -302,11 +344,11 @@ static void desync(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr, co
     ttl = decoy_ttl(g_opts.fake_ttl, hops_find(k));
     for (r = 0; ttl >= 0 && r < (UINT)g_opts.fake_repeat; r++) {
         if (g_opts.fake_badsum)
-            send_segment(emit, pkt, hdr, tcp_off, addr, fake, fake_len, 0, ttl, 1, 0);
+            send_segment(emit, pkt, hdr, tcp_off, addr, fake, fake_len, 0, ttl, 1, 0, 0);
         if (g_opts.fake_badseq)
-            send_segment(emit, pkt, hdr, tcp_off, addr, fake, fake_len, 0, ttl, 0, 1);
+            send_segment(emit, pkt, hdr, tcp_off, addr, fake, fake_len, 0, ttl, 0, 1, 0);
         if (!g_opts.fake_badsum && !g_opts.fake_badseq && ttl > 0)
-            send_segment(emit, pkt, hdr, tcp_off, addr, fake, fake_len, 0, ttl, 0, 0);
+            send_segment(emit, pkt, hdr, tcp_off, addr, fake, fake_len, 0, ttl, 0, 0, 0);
     }
 
     /* 2. The real request, in two parts: inside the name when it is here and asked for. */
@@ -327,10 +369,19 @@ static pending_hello *pending_find(const flow_key *k)
     return NULL;
 }
 
+static void pending_clear(pending_hello *p)
+{
+    if (p->used) {
+        p->used = 0;
+        if (g_pending_count > 0)
+            g_pending_count--;
+    }
+}
+
 /* Stops waiting: a first segment still kept back goes out as if no name had been found. */
 static void pending_drop(pending_hello *p, emit_fn emit)
 {
-    p->used = 0;
+    pending_clear(p);
     if (p->held_len) {
         UINT len = p->held_len;
         p->held_len = 0;
@@ -340,8 +391,11 @@ static void pending_drop(pending_hello *p, emit_fn emit)
 
 static void pending_expire(emit_fn emit)
 {
-    ULONGLONG now = GetTickCount64();
+    ULONGLONG now;
     UINT i;
+    if (g_pending_count == 0)
+        return;
+    now = GetTickCount64();
     for (i = 0; i < PENDING_SLOTS; i++)
         if (g_pending[i].used && now - g_pending[i].since >= PENDING_MS)
             pending_drop(&g_pending[i], emit);
@@ -364,6 +418,7 @@ static pending_hello *pending_new(const flow_key *k, emit_fn emit)
     }
     memset(p, 0, offsetof(pending_hello, held));
     p->used = 1;
+    g_pending_count++;
     p->k = *k;
     p->since = GetTickCount64();
     return p;
@@ -384,7 +439,8 @@ static int hello_wait(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr,
     p = pending_new(k, emit);
     p->total = total;
     p->have = dlen;
-    p->next_seq = bswap32(tcp->SeqNum) + dlen;
+    p->first_seq = bswap32(tcp->SeqNum);
+    p->next_seq = p->first_seq + dlen;
     memcpy(p->hello, payload, dlen);
     if (!lists_active() || len > sizeof p->held)
         return 0;
@@ -399,12 +455,18 @@ static int hello_wait(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr,
 static void hello_rest(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr, const flow_key *k,
                        PWINDIVERT_TCPHDR tcp, const UINT8 *payload, UINT dlen, emit_fn emit)
 {
-    pending_hello *p = pending_find(k);
-    UINT32 seq = bswap32(tcp->SeqNum);
+    pending_hello *p;
+    UINT32 seq;
     UINT start, stored;
     size_t off, n;
     const char *name;
 
+    if (g_pending_count == 0) {
+        emit(pkt, len, addr);
+        return;
+    }
+    p = pending_find(k);
+    seq = bswap32(tcp->SeqNum);
     if (!p || dlen == 0 || seq != p->next_seq) {
         if (p && dlen && (INT32)(seq - p->next_seq) > 0)
             pending_drop(p, emit);             /* a segment went by unseen: stop waiting */
@@ -428,7 +490,7 @@ static void hello_rest(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr
         return;
     }
     name = (const char *)(p->hello + off);
-    p->used = 0;
+    pending_clear(p);
     if (p->held_len) {
         UINT held_len = p->held_len;
         p->held_len = 0;
@@ -461,7 +523,10 @@ void engine_handle_tcp(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr
     pending_hello *old;
     flow_key k;
 
-    pending_expire(emit);
+    if (InterlockedExchange(&g_resumed, 0))
+        memset(g_hops_used, 0, sizeof g_hops_used);
+    if (g_pending_count > 0)
+        pending_expire(emit);
     if (!WinDivertHelperParsePacket(pkt, len, &ip, &ip6, NULL, NULL, NULL, &tcp, NULL,
                                     &data, &dlen, NULL, NULL) || !tcp || (!ip && !ip6)) {
         emit(pkt, len, addr);
@@ -476,22 +541,40 @@ void engine_handle_tcp(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr
     }
     payload = (const UINT8 *)data;
     if (bswap16(tcp->DstPort) == 443) {
-        if (!payload || dlen <= 5 || payload[0] != 22 || payload[5] != 1) {
+        if (!payload || dlen <= 5 || payload[0] != 22 || payload[1] != 3 || payload[5] != 1) {
             hello_rest(pkt, len, addr, &k, tcp, payload, payload ? dlen : 0, emit);
             return;
         }
         old = pending_find(&k);
-        if (old)
-            pending_drop(old, emit);           /* the hello again: decide now, without waiting */
-        else if (hello_wait(pkt, len, addr, &k, tcp, payload, dlen, emit))
+        if (old) {
+            if (old->held_len && bswap32(tcp->SeqNum) == old->first_seq) {
+                /* Exact retransmission of the held first segment: drop the held copy so
+                 * desync() below sends it once instead of twice. */
+                pending_clear(old);
+                old->held_len = 0;
+            } else {
+                pending_drop(old, emit);
+            }
+        } else if (hello_wait(pkt, len, addr, &k, tcp, payload, dlen, emit)) {
             return;
+        }
     }
     desync(pkt, len, addr, &k, NULL, 0, emit);
 }
 
 static void emit_send(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr)
 {
-    WinDivertSend(g_main, pkt, len, NULL, addr);
+    if (!WinDivertSend(g_main, pkt, len, NULL, addr) && !g_stop) {
+        DWORD err = GetLastError();
+        ULONGLONG now = GetTickCount64();
+        g_send_fails++;
+        if (g_send_log_ms == 0 || now - g_send_log_ms >= 60000) {
+            log_event("warning: TCP packet send failed (%ld time(s); last error %lu)\n",
+                      g_send_fails, err);
+            g_send_fails = 0;
+            g_send_log_ms = now;
+        }
+    }
 }
 
 static const char *open_error(DWORD err)
@@ -519,16 +602,25 @@ static uint32_t make_seed(void)
 
 void engine_reset(void)
 {
-    g_fake_tls_len = (UINT)tls_build_hello_seeded(g_fake_tls, sizeof g_fake_tls,
-                                                  "www.w3.org", make_seed());
-    memset(g_hops, 0, sizeof g_hops);
-    memset(g_pending, 0, sizeof g_pending);
+    UINT i;
+    if (g_opts.tls)
+        g_fake_tls_len = (UINT)tls_build_hello_seeded(g_fake_tls, sizeof g_fake_tls,
+                                                      "www.w3.org", make_seed());
+    memset(g_hops_used, 0, sizeof g_hops_used);
+    for (i = 0; i < PENDING_SLOTS; i++)
+        g_pending[i].used = 0;
+    g_pending_count = 0;
+    g_id_seq = 0;
+    g_send_fails = 0;
+    g_send_log_ms = 0;
+    InterlockedExchange(&g_resumed, 0);
 }
 
 int engine_run(void)
 {
     static UINT8 pkt[WINDIVERT_MTU_MAX];
     WINDIVERT_ADDRESS addr;
+    HANDLE recv_ev = NULL;
     UINT len;
 
     hostlist_init(&g_exclude);
@@ -562,23 +654,63 @@ int engine_run(void)
         return (int)err;
     }
     WinDivertSetParam(g_main, WINDIVERT_PARAM_QUEUE_TIME, 2000);
+    WinDivertSetParam(g_main, WINDIVERT_PARAM_QUEUE_LENGTH, 16384);
+    WinDivertSetParam(g_main, WINDIVERT_PARAM_QUEUE_SIZE, 16 * 1024 * 1024);
 
-    if (g_opts.block_quic) {
+    if (engine_quic_active()) {
         /* Dropped inside the kernel: no packet is ever copied to the engine. */
         g_quic = WinDivertOpen(engine_quic_filter(), WINDIVERT_LAYER_NETWORK, 1, WINDIVERT_FLAG_DROP);
         if (g_quic == INVALID_HANDLE_VALUE)
             log_event("warning: could not block QUIC (error %lu)\n", GetLastError());
     }
 
+    recv_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     log_event("GhostDPI engine %s running (desync=%s, dns=%s, quic=%s)\n", GHOSTDPI_VERSION,
               g_opts.tls || g_opts.http ? "on" : "off",
-              g_opts.dns ? dns_active_profile() : "off", g_opts.block_quic ? "on" : "off");
+              g_opts.dns ? dns_active_profile() : "off", engine_quic_active() ? "on" : "off");
     while (!g_stop) {
         PWINDIVERT_UDPHDR udp = NULL;
-        if (!WinDivertRecv(g_main, pkt, sizeof pkt, &len, &addr)) {
-            if (g_stop || GetLastError() == ERROR_NO_DATA) break;
-            continue;
+        if (recv_ev) {
+            OVERLAPPED ov;
+            UINT addr_len = sizeof addr;
+            DWORD bytes = 0;
+
+            memset(&ov, 0, sizeof ov);
+            ov.hEvent = recv_ev;
+            ResetEvent(recv_ev);
+            len = 0;
+            if (!WinDivertRecvEx(g_main, pkt, sizeof pkt, &len, 0, &addr, &addr_len, &ov)) {
+                DWORD err = GetLastError();
+                if (err != ERROR_IO_PENDING) {
+                    if (g_stop || err == ERROR_NO_DATA || err == ERROR_OPERATION_ABORTED) break;
+                    continue;
+                }
+                while (WaitForSingleObject(recv_ev, g_pending_count > 0 ? 50 : INFINITE) == WAIT_TIMEOUT) {
+                    pending_expire(emit_send);
+                    if (g_stop) break;
+                }
+                if (g_stop) {
+                    CancelIoEx(g_main, &ov);
+                    GetOverlappedResult(g_main, &ov, &bytes, TRUE);
+                    break;
+                }
+                if (!GetOverlappedResult(g_main, &ov, &bytes, TRUE)) {
+                    DWORD gerr = GetLastError();
+                    if (g_stop || gerr == ERROR_NO_DATA || gerr == ERROR_OPERATION_ABORTED) break;
+                    continue;
+                }
+                len = (UINT)bytes;
+            } else if (len == 0 && GetOverlappedResult(g_main, &ov, &bytes, FALSE)) {
+                len = (UINT)bytes;
+            }
+        } else {
+            if (!WinDivertRecv(g_main, pkt, sizeof pkt, &len, &addr)) {
+                if (g_stop || GetLastError() == ERROR_NO_DATA) break;
+                continue;
+            }
         }
+        if (g_pending_count > 0)
+            pending_expire(emit_send);
         WinDivertHelperParsePacket(pkt, len, NULL, NULL, NULL, NULL, NULL, NULL, &udp,
                                    NULL, NULL, NULL, NULL);
         if (udp)
@@ -587,6 +719,7 @@ int engine_run(void)
             engine_handle_tcp(pkt, len, &addr, emit_send);
     }
 
+    if (recv_ev) CloseHandle(recv_ev);
     if (g_quic != INVALID_HANDLE_VALUE) WinDivertClose(g_quic);
     if (g_opts.dns) dns_shutdown();
     WinDivertClose(g_main);
@@ -595,6 +728,11 @@ int engine_run(void)
     g_quic = g_main = INVALID_HANDLE_VALUE;
     log_event("GhostDPI engine stopped\n");
     return 0;
+}
+
+void engine_on_resume(void)
+{
+    InterlockedExchange(&g_resumed, 1);
 }
 
 void engine_stop(void)

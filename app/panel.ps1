@@ -44,7 +44,7 @@ $ErrorActionPreference = 'Stop'
 # ---------------------------------------------------------------- settings
 
 $AppName     = 'GhostDPI'
-$AppVersion  = '1.5.4'
+$AppVersion  = '1.5.5'
 $Owner       = 'Artapa'
 $ServiceName = 'GhostDPI'
 $EngineExe   = 'ghostdpi-engine.exe'
@@ -66,7 +66,7 @@ $UpdateRepo = 'artapa-labs/GhostDPI'
 # SHA-256 of the files in bin/, written by scripts/build.ps1. A file that does not match is never run.
 # BEGIN ENGINE HASHES
 $EngineFiles = [ordered]@{
-    'ghostdpi-engine.exe' = '3f8849cbf10378d7dfc4ae5fa8c374ef5f420ed7aab02035fde19a1048c84d45'
+    'ghostdpi-engine.exe' = 'dd836ca2da4bdb9ebad59c2b41c2364674d978bc2fe4354855b79d36a3902031'
     'WinDivert.dll'       = '6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e'
     'WinDivert64.sys'     = 'e69b5ba3f0cd6cfb2983e442636e7f0b342b61b15264b0328317d4559c82cf50'
 }
@@ -96,7 +96,14 @@ $DirectStrategy = 7
 $AutoTtlCandidates = @(4, 3, 5, 6, 8)
 $AutoTtlStrategies = @(6, 1, 0)
 
-$DnsProfileKeys = @('cloudflare', 'standard', 'adblock', 'google', 'quad9')
+$DnsProfileKeys = @('google', 'cloudflare', 'cloudflare-sec', 'quad9', 'dnssb', 'adblock', 'adguard-unfiltered', 'standard')
+$FastDnsCandidates = @(
+    @{ Profile = 'google';             Ip = '8.8.8.8' },
+    @{ Profile = 'cloudflare';         Ip = '1.1.1.1' },
+    @{ Profile = 'adguard-unfiltered'; Ip = '94.140.14.140' },
+    @{ Profile = 'quad9';              Ip = '9.9.9.9' }
+)
+$CdnBenchHost = 'www.akamai.com'
 
 # Hosts commonly blocked by ISPs; measured quietly, never shown by name. Measuring puts them
 # before the user's own sites.
@@ -349,6 +356,11 @@ function Get-ListModeLabel($State) {
         'include' { return (T 'list_include' @(@($State.include).Count)) }
         default   { return (T 'list_all') }
     }
+}
+
+# QUIC blocking only runs while TLS desync is active (not in Direct mode).
+function Test-QuicActive($State) {
+    return ($State.quic -and [int]$State.strategy -ne $DirectStrategy)
 }
 
 function Get-EngineArgTokens(
@@ -647,10 +659,12 @@ function Remove-Shortcuts {
 
 $ProbeSource = @'
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Threading.Tasks;
 
@@ -659,7 +673,33 @@ public class GhostProbeResult {
     public int TcpMs; public int TlsMs; public string Error = "";
 }
 
+public class GhostDnsBenchResult {
+    public string Profile; public string Ip; public bool Ok;
+    public int DohMs; public string CdnIp = ""; public int CdnTcpMs; public int Score = int.MaxValue;
+}
+
 public static class GhostProbe {
+    [DllImport("winhttp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr WinHttpOpen(string ua, int access, string proxy, string bypass, int flags);
+    [DllImport("winhttp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr WinHttpConnect(IntPtr s, string host, ushort port, int res);
+    [DllImport("winhttp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr WinHttpOpenRequest(IntPtr c, string verb, string path, string ver, string refe, IntPtr acc, uint flags);
+    [DllImport("winhttp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool WinHttpSendRequest(IntPtr r, string hdrs, int hlen, byte[] opt, int olen, int tlen, IntPtr ctx);
+    [DllImport("winhttp.dll", SetLastError = true)]
+    static extern bool WinHttpReceiveResponse(IntPtr r, IntPtr res);
+    [DllImport("winhttp.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool WinHttpQueryHeaders(IntPtr r, uint lvl, string name, out uint buf, ref uint len, IntPtr idx);
+    [DllImport("winhttp.dll", SetLastError = true)]
+    static extern bool WinHttpReadData(IntPtr r, byte[] buf, int len, out int got);
+    [DllImport("winhttp.dll", SetLastError = true)]
+    static extern bool WinHttpSetTimeouts(IntPtr h, int a, int b, int c, int d);
+    [DllImport("winhttp.dll", SetLastError = true)]
+    static extern bool WinHttpSetOption(IntPtr h, uint opt, ref uint val, uint len);
+    [DllImport("winhttp.dll", SetLastError = true)]
+    static extern bool WinHttpCloseHandle(IntPtr h);
+
     // Opens a TLS connection to every host at once, completes the handshake and closes it.
     // No request is sent. ips[i] (optional) skips the DNS lookup for hosts[i].
     public static GhostProbeResult[] Run(string[] hosts, string[] ips, int timeoutMs) {
@@ -673,6 +713,125 @@ public static class GhostProbe {
         var results = new GhostProbeResult[tasks.Length];
         for (int i = 0; i < tasks.Length; i++) results[i] = tasks[i].Result;
         return results;
+    }
+
+    // Measures warm DoH lookup latency plus TCP 443 RTT to the resolved CDN node for each server.
+    public static GhostDnsBenchResult[] MeasureDns(string[] profiles, string[] ips, string cdnHost, int timeoutMs) {
+        byte[] query = BuildDnsQuery(cdnHost);
+        var tasks = new Task<GhostDnsBenchResult>[profiles.Length];
+        for (int i = 0; i < profiles.Length; i++) {
+            string prof = profiles[i], ip = ips[i];
+            tasks[i] = Task.Run(() => BenchOneDns(prof, ip, query, timeoutMs));
+        }
+        Task.WaitAll(tasks);
+        var results = new GhostDnsBenchResult[tasks.Length];
+        for (int i = 0; i < tasks.Length; i++) results[i] = tasks[i].Result;
+        return results;
+    }
+
+    static byte[] BuildDnsQuery(string domain) {
+        var b = new List<byte> { 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+        foreach (var part in domain.Split('.')) {
+            b.Add((byte)part.Length);
+            foreach (char c in part) b.Add((byte)c);
+        }
+        b.AddRange(new byte[] { 0, 0, 1, 0, 1 });
+        return b.ToArray();
+    }
+
+    static string ParseFirstA(byte[] m, int len) {
+        if (len < 12) return "";
+        int qd = (m[4] << 8) | m[5], an = (m[6] << 8) | m[7], pos = 12;
+        for (int k = 0; k < qd && pos < len; k++) {
+            while (pos < len && m[pos] != 0) {
+                if ((m[pos] & 0xC0) == 0xC0) { pos += 2; goto qDone; }
+                pos += 1 + m[pos];
+            }
+            pos++;
+        qDone:
+            pos += 4;
+        }
+        for (int k = 0; k < an && pos < len; k++) {
+            while (pos < len && m[pos] != 0) {
+                if ((m[pos] & 0xC0) == 0xC0) { pos += 2; goto aDone; }
+                pos += 1 + m[pos];
+            }
+            pos++;
+        aDone:
+            if (pos + 10 > len) break;
+            int rt = (m[pos] << 8) | m[pos + 1], rd = (m[pos + 8] << 8) | m[pos + 9];
+            pos += 10;
+            if (rt == 1 && rd == 4 && pos + 4 <= len)
+                return string.Format("{0}.{1}.{2}.{3}", m[pos], m[pos + 1], m[pos + 2], m[pos + 3]);
+            pos += rd;
+        }
+        return "";
+    }
+
+    static GhostDnsBenchResult BenchOneDns(string profile, string ip, byte[] query, int timeoutMs) {
+        var res = new GhostDnsBenchResult { Profile = profile, Ip = ip };
+        IntPtr s = WinHttpOpen("GhostDPI", 1, null, null, 0);
+        if (s == IntPtr.Zero) return res;
+        IntPtr c = IntPtr.Zero;
+        try {
+            WinHttpSetTimeouts(s, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+            uint h2 = 1; WinHttpSetOption(s, 133, ref h2, 4);
+            c = WinHttpConnect(s, ip, 443, 0);
+            if (c == IntPtr.Zero) return res;
+            string hdr = "Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n";
+            byte[] buf = new byte[4096], chunk = new byte[1024];
+            int total = 0, minDoh = int.MaxValue;
+            // Warm up TLS/HTTP2 once, then take the minimum of 3 warm queries to ignore line jitter.
+            for (int attempt = 0; attempt < 4; attempt++) {
+                var sw = Stopwatch.StartNew();
+                IntPtr r = WinHttpOpenRequest(c, "POST", "/dns-query", null, null, IntPtr.Zero, 0x00800000);
+                if (r == IntPtr.Zero) return res;
+                uint st = 0, sz = 4; int got = 0; total = 0;
+                bool ok = WinHttpSendRequest(r, hdr, -1, query, query.Length, query.Length, IntPtr.Zero) &&
+                          WinHttpReceiveResponse(r, IntPtr.Zero) &&
+                          WinHttpQueryHeaders(r, 0x20000013, null, out st, ref sz, IntPtr.Zero) && st == 200;
+                if (ok) {
+                    while (total < buf.Length && WinHttpReadData(r, chunk, Math.Min(chunk.Length, buf.Length - total), out got) && got > 0) {
+                        Buffer.BlockCopy(chunk, 0, buf, total, got);
+                        total += got;
+                    }
+                }
+                WinHttpCloseHandle(r);
+                if (!ok || total < 12) continue;
+                if (attempt > 0) {
+                    int ms = (int)sw.ElapsedMilliseconds;
+                    if (ms < minDoh) minDoh = ms;
+                }
+            }
+            if (minDoh == int.MaxValue) return res;
+            res.DohMs = minDoh;
+            res.CdnIp = ParseFirstA(buf, total);
+            res.CdnTcpMs = timeoutMs;
+            if (!string.IsNullOrEmpty(res.CdnIp)) {
+                IPAddress addr;
+                if (IPAddress.TryParse(res.CdnIp, out addr)) {
+                    int minTcp = int.MaxValue;
+                    for (int t = 0; t < 2; t++) {
+                        var sw = Stopwatch.StartNew();
+                        using (var tcp = new TcpClient(addr.AddressFamily)) {
+                            try {
+                                if (tcp.ConnectAsync(addr, 443).Wait(timeoutMs)) {
+                                    int ms = (int)sw.ElapsedMilliseconds;
+                                    if (ms < minTcp) minTcp = ms;
+                                }
+                            } catch { }
+                        }
+                    }
+                    if (minTcp != int.MaxValue) res.CdnTcpMs = minTcp;
+                }
+            }
+            res.Ok = true;
+            res.Score = res.DohMs + (res.CdnTcpMs * 2);
+            return res;
+        } finally {
+            if (c != IntPtr.Zero) WinHttpCloseHandle(c);
+            WinHttpCloseHandle(s);
+        }
     }
 
     static GhostProbeResult One(string host, string ipText, int timeoutMs) {
@@ -717,6 +876,225 @@ function Initialize-Probe {
 function Invoke-Probe([string[]]$Hosts, [string[]]$Ips = $null, [int]$TimeoutMs = $ProbeTimeoutMs) {
     Initialize-Probe
     return @([GhostProbe]::Run($Hosts, $Ips, $TimeoutMs))
+}
+
+function Invoke-DnsBenchmark([int]$TimeoutMs = 3000) {
+    Initialize-Probe
+    $profs = [string[]]@($FastDnsCandidates | ForEach-Object { $_.Profile })
+    $ips   = [string[]]@($FastDnsCandidates | ForEach-Object { $_.Ip })
+    return @([GhostProbe]::MeasureDns($profs, $ips, $CdnBenchHost, $TimeoutMs))
+}
+
+function Select-BestDns($Results) {
+    $ok = @($Results | Where-Object { $_.Ok } | Sort-Object Score, DohMs)
+    if ($ok.Count -eq 0) { return $null }
+    return $ok[0]
+}
+
+function Find-FastestDns {
+    Write-Info (T 'dns_wiz_measuring')
+    $best = Select-BestDns (Invoke-DnsBenchmark)
+    if ($best) {
+        Write-Ok (T 'dns_wiz_fastest_ok' @((Get-DnsShort $best.Profile), $best.DohMs, $best.CdnTcpMs))
+        return $best.Profile
+    }
+    Write-Warn (T 'dns_wiz_fastest_fallback' @((Get-DnsShort 'cloudflare')))
+    return 'cloudflare'
+}
+
+function Resolve-DnsChoice([string]$Tier, [bool]$Adblock, [bool]$Malware, [string]$FastestProfile = 'cloudflare') {
+    if ($Adblock) { return 'adblock' }
+    switch ($Tier) {
+        '1' { if ($FastestProfile) { return $FastestProfile } else { return 'cloudflare' } }
+        '2' { if ($Malware) { return 'cloudflare-sec' } else { return 'cloudflare' } }
+        '3' { return 'quad9' }
+        '4' { return 'dnssb' }
+        default { return 'cloudflare' }
+    }
+}
+
+function Select-DnsMode($State) {
+    Write-Host ''
+    Write-Step (T 'dns_wiz_title')
+    Write-MenuItem '1' (T 'dns_wiz_1') '' (T 'dns_wiz_1_h')
+    Write-MenuItem '2' (T 'dns_wiz_2') '' (T 'dns_wiz_2_h')
+    Write-MenuItem '3' (T 'dns_wiz_3') '' (T 'dns_wiz_3_h')
+    Write-MenuItem '4' (T 'dns_wiz_4') '' (T 'dns_wiz_4_h')
+    Write-Host ''
+    $tier = ''
+    while ($tier -notin @('1', '2', '3', '4')) {
+        Write-Host ("  " + (T 'dns_wiz_prompt')) -ForegroundColor Yellow -NoNewline
+        $tier = "$([Console]::ReadKey($true).KeyChar)"
+        Write-Host $tier
+    }
+    $malware = $false
+    $fastest = 'cloudflare'
+    if ($tier -eq '1') {
+        $fastest = Find-FastestDns
+    } elseif ($tier -eq '2') {
+        $malware = Read-YesNo (T 'dns_wiz_ask_malware')
+    }
+    $baseProfile = Resolve-DnsChoice $tier $false $malware $fastest
+    $adblock = if ($baseProfile -eq 'adguard-unfiltered') {
+        Read-YesNo (T 'dns_wiz_ask_adblock_ag')
+    } else {
+        Read-YesNo (T 'dns_wiz_ask_adblock_replace' @((Get-DnsShort $baseProfile)))
+    }
+    $State.dns = $true
+    $State.dnsProfile = Resolve-DnsChoice $tier $adblock $malware $fastest
+    Write-Ok (T 'dns_wiz_selected' @((Get-DnsDesc $State.dnsProfile)))
+}
+
+# Pure helper: returns active interface DNS IPs that Windows auto-upgrades to its own DoH,
+# bypassing GhostDPI's UDP 53 interceptor.
+function Find-DohBypassIps([string[]]$ActiveDnsIps, $DohEntries) {
+    $autoIps = @($DohEntries | Where-Object { $_.AutoUpgrade -eq $true } | ForEach-Object { "$($_.ServerAddress)" })
+    return @($ActiveDnsIps | Where-Object { $_ -and ($autoIps -contains $_) } | Select-Object -Unique)
+}
+
+function Get-WindowsDohBypass {
+    try {
+        $upIdx = @(Get-NetAdapter -ErrorAction Stop | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { $_.ifIndex })
+        if ($upIdx.Count -eq 0) { return @() }
+        $activeIps = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction Stop |
+                       Where-Object { $upIdx -contains $_.InterfaceIndex } |
+                       ForEach-Object { $_.ServerAddresses })
+        if ($activeIps.Count -eq 0) { return @() }
+        $doh = @(Get-DnsClientDohServerAddress -ErrorAction Stop)
+        return @(Find-DohBypassIps $activeIps $doh)
+    } catch { return @() }
+}
+
+function Get-NetworkOptimizationIssues($State) {
+    $issues = @()
+    if ($State.dns) {
+        $bypass = @(Get-WindowsDohBypass)
+        if ($bypass.Count -gt 0) {
+            $issues += [pscustomobject]@{ Kind = 'WindowsDoh'; Ips = $bypass }
+        }
+    }
+    try {
+        $tcp = Get-NetTCPSetting -SettingName Internet -ErrorAction Stop | Select-Object -First 1
+        if ($tcp -and "$($tcp.AutoTuningLevelLocal)" -in @('Disabled', 'HighlyRestricted')) {
+            $issues += [pscustomobject]@{ Kind = 'TcpAutoTuning'; Value = "$($tcp.AutoTuningLevelLocal)" }
+        }
+    } catch { }
+    try {
+        $off = Get-NetOffloadGlobalSetting -ErrorAction Stop
+        if ($off -and "$($off.ReceiveSideScaling)" -eq 'Disabled') {
+            $issues += [pscustomobject]@{ Kind = 'Rss' }
+        }
+    } catch { }
+    try {
+        $eths = @(Get-NetAdapter -Physical -ErrorAction Stop |
+                  Where-Object { $_.Status -eq 'Up' -and $_.MediaType -match '802\.3' })
+        foreach ($nic in $eths) {
+            $props = @(Get-NetAdapterAdvancedProperty -Name $nic.Name -ErrorAction SilentlyContinue |
+                       Where-Object {
+                           ($_.RegistryKeyword -match '^(EEE|AdvancedEEE|GreenEthernet|PowerSavingMode|UltraLowPower|EnableGreenEthernet)$' -or
+                            $_.DisplayName -match 'Energy[- ]Efficient|Green Ethernet|Power Saving') -and
+                           @($_.RegistryValue) -contains '1'
+                       })
+            foreach ($p in $props) {
+                $issues += [pscustomobject]@{
+                    Kind = 'EthernetPower'; Adapter = $nic.Name; Keyword = $p.RegistryKeyword
+                    DisplayName = $p.DisplayName; DisplayValue = $p.DisplayValue
+                }
+            }
+        }
+    } catch { }
+    return $issues
+}
+
+function Repair-WindowsDohBypass([string[]]$Ips) {
+    $ipList = $Ips -join ', '
+    try {
+        foreach ($ip in $Ips) {
+            Set-DnsClientDohServerAddress -ServerAddress $ip -AutoUpgrade $false -AllowFallbackToUdp $true -ErrorAction Stop
+        }
+        Clear-DnsClientCache -ErrorAction SilentlyContinue
+        Write-Ok (T 'net_doh_fixed' @($ipList))
+        return $true
+    } catch {
+        Write-Bad (T 'net_fix_err' @($_.Exception.Message))
+        return $false
+    }
+}
+
+function Get-ConflictingDpiTools {
+    return @(Get-Process -Name $OtherDpiTools -ErrorAction SilentlyContinue |
+             Where-Object { -not (Test-OwnLegacyProcess $_) } |
+             ForEach-Object { $_.ProcessName } | Select-Object -Unique)
+}
+
+function Stop-ConflictingDpiTools([string[]]$Names) {
+    try {
+        @(Get-Process -Name $Names -ErrorAction SilentlyContinue |
+          Where-Object { -not (Test-OwnLegacyProcess $_) }) |
+            Stop-Process -Force -ErrorAction Stop
+        Write-Ok (T 'fail_fix_dpi_stopped' @(($Names -join ', ')))
+        return $true
+    } catch {
+        Write-Bad (T 'net_fix_err' @($_.Exception.Message))
+        return $false
+    }
+}
+
+function Invoke-NetworkOptimize($State, [switch]$OnlyDoh, [switch]$SkipDoh) {
+    if ($OnlyDoh) {
+        if (-not $State.dns) { return $false }
+        $bypass = @(Get-WindowsDohBypass)
+        if ($bypass.Count -eq 0) { return $false }
+        $ipList = $bypass -join ', '
+        Write-Warn (T 'net_doh_warn' @($ipList))
+        if (Read-YesNo (T 'net_doh_ask' @($ipList))) { return (Repair-WindowsDohBypass $bypass) }
+        return $false
+    }
+    Write-Step (T 'net_step')
+    $issues = @(Get-NetworkOptimizationIssues $State)
+    if ($SkipDoh) { $issues = @($issues | Where-Object { $_.Kind -ne 'WindowsDoh' }) }
+    if ($issues.Count -eq 0) {
+        Write-Ok (T 'net_all_ok')
+        return
+    }
+    foreach ($it in $issues) {
+        switch ($it.Kind) {
+            'WindowsDoh' {
+                $ipList = $it.Ips -join ', '
+                Write-Warn (T 'net_doh_warn' @($ipList))
+                if (Read-YesNo (T 'net_doh_ask' @($ipList))) { [void](Repair-WindowsDohBypass $it.Ips) }
+            }
+            'TcpAutoTuning' {
+                Write-Warn (T 'net_autotune_warn' @($it.Value))
+                if (Read-YesNo (T 'net_autotune_ask')) {
+                    try {
+                        & netsh.exe int tcp set global autotuninglevel=normal 2>&1 | Out-Null
+                        if ($LASTEXITCODE -ne 0) { throw "netsh exit $LASTEXITCODE" }
+                        Write-Ok (T 'net_autotune_fixed')
+                    } catch { Write-Bad (T 'net_fix_err' @($_.Exception.Message)) }
+                }
+            }
+            'Rss' {
+                Write-Warn (T 'net_rss_warn')
+                if (Read-YesNo (T 'net_rss_ask')) {
+                    try {
+                        & netsh.exe int tcp set global rss=enabled 2>&1 | Out-Null
+                        if ($LASTEXITCODE -ne 0) { throw "netsh exit $LASTEXITCODE" }
+                        Write-Ok (T 'net_rss_fixed')
+                    } catch { Write-Bad (T 'net_fix_err' @($_.Exception.Message)) }
+                }
+            }
+            'EthernetPower' {
+                Write-Warn (T 'net_eee_warn' @($it.DisplayName, $it.DisplayValue))
+                if (Read-YesNo (T 'net_eee_ask' @($it.Adapter))) {
+                    try {
+                        Set-NetAdapterAdvancedProperty -Name $it.Adapter -RegistryKeyword $it.Keyword -RegistryValue 0 -ErrorAction Stop
+                        Write-Ok (T 'net_eee_fixed' @($it.Adapter))
+                    } catch { Write-Bad (T 'net_fix_err' @($_.Exception.Message)) }
+                }
+            }
+        }
+    }
 }
 
 function Get-Average($Values) {
@@ -777,7 +1155,7 @@ function Get-ClockSkewMinutes {
     } catch { return $null }
 }
 
-function Test-StrategyCandidate([string]$Exe, [string]$WorkDir, [string]$EngineArgs, [string[]]$Probe) {
+function Test-StrategyCandidate([string]$Exe, [string]$WorkDir, [string]$EngineArgs, [string[]]$Probe, [int]$TimeoutMs = 2000) {
     $start = @{ FilePath = $Exe; WorkingDirectory = $WorkDir; WindowStyle = 'Hidden'; PassThru = $true }
     if ($EngineArgs) { $start.ArgumentList = $EngineArgs }
     $proc = Start-Process @start
@@ -787,7 +1165,7 @@ function Test-StrategyCandidate([string]$Exe, [string]$WorkDir, [string]$EngineA
         throw (T 'err_engine_start')
     }
     Clear-DnsClientCache -ErrorAction SilentlyContinue
-    $results = Invoke-Probe $Probe -TimeoutMs 2000
+    $results = Invoke-Probe $Probe -TimeoutMs $TimeoutMs
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     [void](Wait-Until { $proc.HasExited })
     $controlOk = @($results | Where-Object { $ControlHosts -contains $_.Host -and $_.Tls }).Count -gt 0
@@ -866,7 +1244,8 @@ function Find-WorkingStrategy($State) {
         if ($c.Ttl -eq 0) { Write-Progress-Line (T 'prog_measuring' @($n, $order.Count)) }
         else { Write-Progress-Line (T 'prog_ttl' @($c.Ttl, ($n - $order.Count), ($candidates.Count - $order.Count))) }
         $engineArgs = Get-EngineArgs $c.Index $probeState -TtlOverride $c.Ttl -DataDir $InstallDir
-        $res = Test-StrategyCandidate $exe $InstallDir $engineArgs $probe
+        $tmo = if ($c.Index -eq $DirectStrategy) { 3000 } else { 2000 }
+        $res = Test-StrategyCandidate $exe $InstallDir $engineArgs $probe $tmo
         if ($c.Index -eq $DirectStrategy) { $directOpen = $res.Open }
         if (Test-BetterResult $res $best $c.Index $c.Ttl) {
             $best = [pscustomobject]@{ Index = $c.Index; Ttl = $c.Ttl; Priority = $res.Priority; Passed = $res.Passed
@@ -924,7 +1303,13 @@ function Confirm-Notice($State, [switch]$Install) {
         Write-Info (T 'consent_declined')
         return $false
     }
-    if ($Install) { $State.dns = Read-YesNo (T 'consent_ask_dns' @((Get-DnsShort $State.dnsProfile))) }
+    if ($Install) {
+        if (Read-YesNo (T 'dns_wiz_ask_enable')) {
+            Select-DnsMode $State
+        } else {
+            $State.dns = $false
+        }
+    }
     $State.consent = if ($Install) { 'install' } else { 'manual' }
     Write-Host ''
     return $true
@@ -932,8 +1317,16 @@ function Confirm-Notice($State, [switch]$Install) {
 
 function Invoke-Install {
     $state = Get-State
+    $hadConsent = $state.consent -eq 'install'
     Write-Host ''
     if (-not (Confirm-Notice $state -Install)) { return }
+    if ($hadConsent) {
+        $curDns = if ($state.dns) { Get-DnsShort $state.dnsProfile } else { T 'off' }
+        if (Read-YesNo (T 'dns_wiz_ask_change' @($curDns))) {
+            if (Read-YesNo (T 'dns_wiz_ask_enable')) { Select-DnsMode $state } else { $state.dns = $false }
+        }
+    }
+    [void](Invoke-NetworkOptimize $state -OnlyDoh)
     $sw = [Diagnostics.Stopwatch]::StartNew()
     Write-Step (T 'inst_step1')
     Stop-Engine
@@ -988,10 +1381,13 @@ function Invoke-Install {
     $hosts = Get-ProbeHosts $state
     $pins = @(Get-HostsPins $hosts)
     $results = Invoke-Probe $hosts
-    Show-AccessSummary @($results | Where-Object { @($pins.Name) -notcontains $_.Host }) -Manual:$state.manualStrategy
+    $unpinned = @($results | Where-Object { @($pins.Name) -notcontains $_.Host })
+    Show-AccessSummary $unpinned -Manual:$state.manualStrategy
     if ((Show-HostsPins $pins $results) -and (Read-YesNo (T 'ask_hosts_open'))) {
         Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\notepad.exe') -ArgumentList "`"$HostsFile`""
     }
+    Resolve-AccessFailures $state $unpinned $hosts $pins
+    Invoke-NetworkOptimize $state -SkipDoh
 
     Write-Host ''
     Write-Host ("  " + (T 'inst_done' @($sw.Elapsed.TotalSeconds))) -ForegroundColor Green
@@ -1072,7 +1468,7 @@ function Invoke-ManualWindow {
 
     $dnsLabel = if ($state.dns) { Get-DnsShort $state.dnsProfile } else { T 'off' }
     Write-Row (T 'man_row_mode') (T 'man_mode_val') Cyan
-    Write-Row (T 'row_preset')   ("{0}  ·  DNS: {1}  ·  QUIC: {2}" -f (Get-StrategyLabel $state), $dnsLabel, (On-Off $state.quic).ToLower())
+    Write-Row (T 'row_preset')   ("{0}  ·  DNS: {1}  ·  QUIC: {2}" -f (Get-StrategyLabel $state), $dnsLabel, (On-Off (Test-QuicActive $state)).ToLower())
     Write-Row (T 'row_list')     (Get-ListModeLabel $state)
     Write-Host ''
     Write-Ok (T 'man_running')
@@ -1102,6 +1498,153 @@ function Show-AccessSummary($Results, [switch]$Manual) {
         Write-Bad (T 'acc_bad_manual' @($failed.Count, @($Results).Count))
     } else {
         Write-Bad (T 'acc_bad' @($failed.Count, @($Results).Count))
+    }
+}
+
+# Pure helper: groups failed probe results by root cause so the UI can explain and auto-fix them.
+function Get-FailureCauses($Results) {
+    $failed = @($Results | Where-Object { -not $_.Tls })
+    $dns = 0; $tcp = 0; $timeout = 0; $cert = 0; $reset = 0
+    foreach ($r in $failed) {
+        $err = "$($r.Error)"
+        switch ($err) {
+            'dns'         { $dns++ }
+            'tcp'         { $tcp++ }
+            'tcp-timeout' { $tcp++ }
+            'tls-timeout' { $timeout++ }
+            'tls-cert'    { $cert++ }
+            'tls-reset'   { $reset++ }
+            default {
+                if ($r.PSObject.Properties['Dns'] -and -not $r.Dns)     { $dns++ }
+                elseif ($r.PSObject.Properties['Tcp'] -and -not $r.Tcp) { $tcp++ }
+                elseif ($r.PSObject.Properties['Tcp'] -and $r.Tcp)      { $reset++ }
+            }
+        }
+    }
+    return [pscustomobject]@{
+        Total = $failed.Count; Dns = $dns; TcpFail = $tcp
+        TlsTimeout = $timeout; TlsCert = $cert; TlsReset = $reset
+    }
+}
+
+function Invoke-RemeasureStrategy($State) {
+    $State.manualStrategy = $false
+    $State.ttl = 0
+    try {
+        Stop-Engine
+        $found = Find-WorkingStrategy $State
+        if ($found.Index -ge 0) {
+            $State.strategy = $found.Index; $State.ttl = $found.Ttl
+            $State.autoExclude = @($found.Spare | Where-Object { $_ })
+        } elseif ($found.Safe -ge 0) {
+            $State.strategy = $found.Safe; $State.ttl = $found.SafeTtl
+            $State.autoExclude = @($found.Spare | Where-Object { $_ })
+        } else {
+            throw (T 'err_breaks_net')
+        }
+        Update-ActiveConfig $State
+        return $true
+    } catch {
+        Clear-Progress-Line
+        Write-Bad $_.Exception.Message
+        Restore-PreviousService
+        return $false
+    }
+}
+
+function Resolve-AccessFailures($State, $UnpinnedResults, [string[]]$AllHosts, $Pins) {
+    $c = Get-FailureCauses $UnpinnedResults
+    if ($c.Total -eq 0) { return }
+    $fixed = $false
+    $askedDns = $false
+
+    if ($c.Dns -gt 0) {
+        Write-Warn (T 'fail_cause_dns' @($c.Dns))
+        if (-not $State.dns) {
+            if (Read-YesNo (T 'fail_fix_enable_dns')) {
+                $State.dns = $true
+                $State.dnsProfile = Find-FastestDns
+                Update-ActiveConfig $State
+                $fixed = $true
+            }
+            $askedDns = $true
+        } else {
+            $dohBypass = @(Get-WindowsDohBypass)
+            if ($dohBypass.Count -gt 0) {
+                $ipList = $dohBypass -join ', '
+                Write-Warn (T 'net_doh_warn' @($ipList))
+                if (Read-YesNo (T 'net_doh_ask' @($ipList))) {
+                    if (Repair-WindowsDohBypass $dohBypass) { $fixed = $true }
+                }
+            } elseif (Read-YesNo (T 'fail_fix_fast_dns')) {
+                $best = Find-FastestDns
+                if ($best -ne $State.dnsProfile) {
+                    $State.dnsProfile = $best
+                    Update-ActiveConfig $State
+                    $fixed = $true
+                }
+            }
+            $askedDns = $true
+        }
+    }
+
+    if ($c.TlsTimeout -gt 0) {
+        Write-Warn (T 'fail_cause_timeout' @($c.TlsTimeout))
+        if ($State.dns -and -not $askedDns) {
+            $dohBypass = @(Get-WindowsDohBypass)
+            if ($dohBypass.Count -gt 0) {
+                $ipList = $dohBypass -join ', '
+                Write-Warn (T 'net_doh_warn' @($ipList))
+                if (Read-YesNo (T 'net_doh_ask' @($ipList))) {
+                    if (Repair-WindowsDohBypass $dohBypass) { $fixed = $true }
+                }
+            } elseif (Read-YesNo (T 'fail_fix_fast_dns')) {
+                $best = Find-FastestDns
+                if ($best -ne $State.dnsProfile) {
+                    $State.dnsProfile = $best
+                    Update-ActiveConfig $State
+                    $fixed = $true
+                }
+            }
+            $askedDns = $true
+        }
+    }
+
+    if ($c.TlsReset -gt 0) {
+        Write-Warn (T 'fail_cause_reset' @($c.TlsReset))
+    }
+
+    if ($c.TlsReset -gt 0 -or $c.TlsTimeout -gt 0) {
+        $others = @(Get-ConflictingDpiTools)
+        if ($others.Count -gt 0) {
+            $otherList = $others -join ', '
+            Write-Warn (T 'diag_dpi_other' @($otherList))
+            if (Read-YesNo (T 'fail_fix_stop_dpi' @($otherList))) {
+                if (Stop-ConflictingDpiTools $others) { $fixed = $true }
+            }
+        }
+        if ($State.manualStrategy -and (Read-YesNo (T 'fail_fix_auto_strat'))) {
+            if (Invoke-RemeasureStrategy $State) { $fixed = $true }
+        }
+    }
+
+    if ($c.TlsCert -gt 0) {
+        Write-Warn (T 'fail_cause_cert' @($c.TlsCert))
+        $skew = Get-ClockSkewMinutes
+        if ($null -ne $skew -and $skew -gt 5) { Write-Bad (T 'diag_clk_skew' @($skew)) }
+    }
+
+    if ($c.TcpFail -gt 0) {
+        Write-Warn (T 'fail_cause_tcp' @($c.TcpFail))
+    }
+
+    if ($fixed) {
+        Write-Info (T 'fail_rechecking')
+        Clear-DnsClientCache -ErrorAction SilentlyContinue
+        $recheck = Invoke-Probe $AllHosts
+        Show-AccessSummary @($recheck | Where-Object { @($Pins.Name) -notcontains $_.Host }) -Manual:$State.manualStrategy
+    } elseif ($c.TlsReset -gt 0 -and -not $State.manualStrategy) {
+        Write-Info (T 'inst_info_other_vpn')
     }
 }
 
@@ -1148,11 +1691,21 @@ function Invoke-Diagnostics {
     $doh = Resolve-Doh 'www.cloudflare.com'
     if ($doh.Ok) { Write-Ok (T 'diag_doh_ok'); $report.Add((T 'rep_doh_ok')) }
     else         { Write-Bad (T 'diag_doh_bad'); $report.Add((T 'rep_doh_bad')) }
-    if (Test-DnsInterception) {
+    $dnsIntercept = Test-DnsInterception
+    if ($dnsIntercept) {
         if ($dnsProtected) { Write-Ok (T 'diag_dns_int_ok'); $report.Add((T 'rep_int_ok')) }
         else { Write-Warn (T 'diag_dns_int_warn'); $report.Add((T 'rep_int_yes')) }
     } else {
         Write-Ok (T 'diag_dns_int_none'); $report.Add((T 'rep_int_no'))
+    }
+    $winDoh = @()
+    if ($state.dns) {
+        $winDoh = @(Get-WindowsDohBypass)
+        if ($winDoh.Count -gt 0) {
+            $ipsText = $winDoh -join ', '
+            Write-Warn (T 'diag_win_doh_warn' @($ipsText))
+            $report.Add((T 'rep_win_doh' @($ipsText)))
+        }
     }
 
     Write-Step (T 'diag_s_acc')
@@ -1161,10 +1714,12 @@ function Invoke-Diagnostics {
     $results = Invoke-Probe ($hosts + $ControlHosts)
     $control = @($results | Where-Object { $ControlHosts -contains $_.Host })
     $blocked = @($results | Where-Object { $ControlHosts -notcontains $_.Host -and @($pins.Name) -notcontains $_.Host })
+    $deadPin = $false
     if ($pins.Count) {
-        [void](Show-HostsPins $pins $results)
+        $deadPin = Show-HostsPins $pins $results
         $report.Add((T 'rep_hosts_pin' @($pins.Count)))
     }
+    $causes = $null
     if (@($control | Where-Object { $_.Dns }).Count -eq 0) {
         Write-Bad (T 'diag_acc_nodns'); $report.Add((T 'rep_acc_nodns'))
     } else {
@@ -1177,12 +1732,12 @@ function Invoke-Diagnostics {
         Show-AccessSummary $blocked -Manual:$state.manualStrategy
         $okCount = @($blocked | Where-Object { $_.Tls }).Count
         $report.Add((T 'rep_probes' @($okCount, @($blocked).Count)))
-        $dpiHits = @($blocked | Where-Object { $_.Tcp -and -not $_.Tls }).Count
-        $dnsHits = @($blocked | Where-Object { -not $_.Dns }).Count
-        $ipHits  = @($blocked | Where-Object { $_.Dns -and -not $_.Tcp }).Count
-        if ($dpiHits) { Write-Info (T 'diag_dpi_hits' @($dpiHits)); $report.Add((T 'rep_dpi' @($dpiHits))) }
-        if ($dnsHits) { Write-Info (T 'diag_dns_hits' @($dnsHits)); $report.Add((T 'rep_dns' @($dnsHits))) }
-        if ($ipHits)  { Write-Info (T 'diag_ip_hits'  @($ipHits));  $report.Add((T 'rep_ip'  @($ipHits))) }
+        $causes = Get-FailureCauses $blocked
+        if ($causes.TlsReset)   { Write-Info (T 'diag_dpi_hits'     @($causes.TlsReset));   $report.Add((T 'rep_dpi'     @($causes.TlsReset))) }
+        if ($causes.TlsTimeout) { Write-Info (T 'diag_timeout_hits' @($causes.TlsTimeout)); $report.Add((T 'rep_timeout' @($causes.TlsTimeout))) }
+        if ($causes.TlsCert)    { Write-Info (T 'diag_cert_hits'    @($causes.TlsCert));    $report.Add((T 'rep_cert'    @($causes.TlsCert))) }
+        if ($causes.Dns)        { Write-Info (T 'diag_dns_hits'     @($causes.Dns));        $report.Add((T 'rep_dns'     @($causes.Dns))) }
+        if ($causes.TcpFail)    { Write-Info (T 'diag_ip_hits'      @($causes.TcpFail));    $report.Add((T 'rep_ip'      @($causes.TcpFail))) }
     }
 
     Write-Step (T 'diag_s_sys')
@@ -1199,8 +1754,7 @@ function Invoke-Diagnostics {
         $_.Status -eq 'Up' -and $_.InterfaceDescription -match 'TAP-|WireGuard|Wintun|OpenVPN|VPN|Tailscale' })
     if ($vpn.Count) { Write-Info (T 'diag_vpn_up' @(($vpn | ForEach-Object { $_.Name }) -join ', ')); $report.Add((T 'rep_vpn' @($vpn.Count))) }
 
-    $others = @(Get-Process -Name $OtherDpiTools -ErrorAction SilentlyContinue |
-                Where-Object { -not (Test-OwnLegacyProcess $_) } | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
+    $others = @(Get-ConflictingDpiTools)
     if ($others.Count) { Write-Warn (T 'diag_dpi_other' @(($others -join ', '))); $report.Add((T 'rep_other_dpi' @(($others -join ', ')))) }
     else { Write-Ok (T 'diag_dpi_none'); $report.Add((T 'rep_no_other_dpi')) }
 
@@ -1210,7 +1764,7 @@ function Invoke-Diagnostics {
 
     Write-Step $AppName
     $dnsDesc = if ($state.dns) { Get-DnsShort $state.dnsProfile } else { T 'off' }
-    $report.Add((T 'rep_cfg' @((Get-StrategyLabel $state), $dnsDesc, (On-Off $state.quic), (Get-ListModeLabel $state))))
+    $report.Add((T 'rep_cfg' @((Get-StrategyLabel $state), $dnsDesc, (On-Off (Test-QuicActive $state)), (Get-ListModeLabel $state))))
     if (-not $svc) {
         if ($manualRunning) {
             $res = Get-ResourceText
@@ -1238,6 +1792,64 @@ function Invoke-Diagnostics {
         if (Test-EngineFiles $InstallDir) { Write-Ok (T 'diag_files_ok'); $report.Add((T 'rep_f_ok')) }
         elseif (Test-UpdateReady) { Write-Warn (T 'diag_upd_ready'); $report.Add((T 'rep_f_upd')) }
         else { Write-Bad (T 'diag_files_bad'); $report.Add((T 'rep_f_bad')) }
+    }
+
+    $netIssues = @(Get-NetworkOptimizationIssues $state | Where-Object { $_.Kind -ne 'WindowsDoh' })
+    $canEnableDns = (-not $state.dns) -and ($dnsIntercept -or ($causes -and $causes.Dns -gt 0))
+    $canSwitchFastDns = ($running -or $manualRunning) -and $state.dns -and ($winDoh.Count -eq 0) -and ($causes -and ($causes.TlsTimeout -gt 0 -or $causes.Dns -gt 0))
+    $canResetManual = [bool]$svc -and $state.manualStrategy -and ($causes -and ($causes.TlsReset -gt 0 -or $causes.TlsTimeout -gt 0))
+    if ($winDoh.Count -gt 0 -or $others.Count -gt 0 -or $canEnableDns -or $canSwitchFastDns -or $canResetManual -or $deadPin) {
+        Write-Host ''
+        Write-Step (T 'diag_s_fix')
+        $recheckNeeded = $false
+        if ($winDoh.Count -gt 0) {
+            $ipsText = $winDoh -join ', '
+            if (Read-YesNo (T 'net_doh_ask' @($ipsText))) {
+                if (Repair-WindowsDohBypass $winDoh) { $recheckNeeded = $true }
+            }
+        }
+        if ($others.Count -gt 0) {
+            $otherList = $others -join ', '
+            if (Read-YesNo (T 'fail_fix_stop_dpi' @($otherList))) {
+                if (Stop-ConflictingDpiTools $others) { $recheckNeeded = $true }
+            }
+        }
+        if ($canEnableDns) {
+            if (Read-YesNo (T 'diag_ask_enable_dns')) {
+                Select-DnsMode $state
+                Update-ActiveConfig $state
+                $recheckNeeded = $true
+            }
+        } elseif ($canSwitchFastDns) {
+            if (Read-YesNo (T 'fail_fix_fast_dns')) {
+                $best = Find-FastestDns
+                if ($best -ne $state.dnsProfile) {
+                    $state.dnsProfile = $best
+                    Update-ActiveConfig $state
+                    $recheckNeeded = $true
+                }
+            }
+        }
+        if ($canResetManual) {
+            if (Read-YesNo (T 'fail_fix_auto_strat')) {
+                if (Invoke-RemeasureStrategy $state) { $recheckNeeded = $true }
+            }
+        }
+        if ($deadPin) {
+            if (Read-YesNo (T 'ask_hosts_open')) {
+                Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\notepad.exe') -ArgumentList "`"$HostsFile`""
+            }
+        }
+        if ($recheckNeeded -and ($running -or $manualRunning -or $svc)) {
+            Write-Info (T 'fail_rechecking')
+            Clear-DnsClientCache -ErrorAction SilentlyContinue
+            $recheck = Invoke-Probe $hosts
+            Show-AccessSummary @($recheck | Where-Object { @($pins.Name) -notcontains $_.Host }) -Manual:$state.manualStrategy
+        }
+    }
+    if ($netIssues.Count -gt 0) {
+        Write-Host ''
+        Invoke-NetworkOptimize $state -SkipDoh
     }
 
     Write-Host ''
@@ -1295,19 +1907,28 @@ function Invoke-SiteTest {
     if (-not $r.Tls -and $doh.Ips.Count -gt 0) { $viaDoh = @(Invoke-Probe @($name) @($doh.Ips[0]))[0] }
     $check = if ($viaDoh) { $viaDoh } else { $r }
 
+    $state = Get-State
     if ($r.Tls) {
         Write-Ok (T 'site_open_ok' @($r.TcpMs, $r.TlsMs))
     } elseif ($viaDoh -and $viaDoh.Tls) {
         Write-Warn (T 'site_doh_only')
+        if (-not $state.dns -and (Read-YesNo (T 'site_ask_enable_dns'))) {
+            Select-DnsMode $state
+            Update-ActiveConfig $state
+        }
     } elseif ($check.Dns -and -not $check.Tcp) {
         Write-Bad (T 'site_ip_block')
     } elseif ($check.Tcp -and $check.Error -eq 'tls-cert') {
         Write-Bad (T 'site_cert_err')
+    } elseif ($check.Tcp -and $check.Error -eq 'tls-timeout') {
+        Write-Bad (T 'site_tls_timeout')
     } elseif ($check.Tcp) {
         Write-Bad (T 'site_dpi_block')
     }
+    if (-not $r.Tls -and $state.dns) {
+        [void](Invoke-NetworkOptimize $state -OnlyDoh)
+    }
 
-    $state = Get-State
     if ((Test-ServiceInstalled) -and $state.sites -notcontains $name -and
         $DefaultProbeHosts -notcontains $name) {
         if (Read-YesNo (T 'site_ask_add')) {
@@ -1520,13 +2141,20 @@ function Invoke-Advanced {
             '1' { $state.dns = -not $state.dns; Update-ActiveConfig $state }
             '2' {
                 Write-Host ''
+                Write-Host ("    [0] " + (T 'adv_dns_fast')) -ForegroundColor Gray
                 for ($i = 0; $i -lt $DnsProfileKeys.Count; $i++) {
                     Write-Host ("    [{0}] {1}" -f ($i + 1), (Get-DnsDesc $DnsProfileKeys[$i])) -ForegroundColor Gray
                 }
                 Write-Host ("  " + (T 'adv_dns_prompt')) -ForegroundColor Gray -NoNewline
                 $k = "$([Console]::ReadKey($true).KeyChar)"
+                Write-Host $k
                 $n = 0
-                if ([int]::TryParse($k, [ref]$n) -and $n -ge 1 -and $n -le $DnsProfileKeys.Count) {
+                if ($k -eq '0') {
+                    $state.dnsProfile = Find-FastestDns
+                    $state.dns = $true
+                    Update-ActiveConfig $state
+                    Start-Sleep -Milliseconds 1200
+                } elseif ([int]::TryParse($k, [ref]$n) -and $n -ge 1 -and $n -le $DnsProfileKeys.Count) {
                     $state.dnsProfile = $DnsProfileKeys[$n - 1]
                     $state.dns = $true
                     Update-ActiveConfig $state
@@ -1750,7 +2378,7 @@ function Show-Panel {
 
     if ($installed -or $manualRunning) {
         Write-Row (T 'row_preset') ("{0}  ·  DNS: {1}  ·  QUIC: {2}" -f
-            (Get-StrategyLabel $state), $dnsText, (On-Off $state.quic).ToLower())
+            (Get-StrategyLabel $state), $dnsText, (On-Off (Test-QuicActive $state)).ToLower())
         if ($state.listMode -ne 'all') { Write-Row (T 'row_list') (Get-ListModeLabel $state) }
         $res = Get-ResourceText
         if ($res) { Write-Row (T 'row_res') $res }

@@ -101,7 +101,7 @@ static UINT make_late_hello(UINT8 *b, UINT size, const char *sni)
 }
 
 /* What the engine sent, in order. */
-static struct { UINT8 pkt[1600]; UINT len; } g_sent[32];
+static struct { UINT8 pkt[2400]; UINT len; } g_sent[32];
 static UINT g_nsent;
 
 static void record(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr)
@@ -231,6 +231,71 @@ static void test_checksum(void)
     check(broken, "a decoy with a broken checksum never carries a valid one");
 }
 
+static UINT make_udp(UINT8 *buf, UINT16 dst_port, const UINT8 *payload, UINT plen)
+{
+    PWINDIVERT_IPHDR ip = (PWINDIVERT_IPHDR)buf;
+    PWINDIVERT_UDPHDR udp = (PWINDIVERT_UDPHDR)(buf + 20);
+    UINT total = 28 + plen;
+
+    memset(buf, 0, 28);
+    ip->Version = 4; ip->HdrLength = 5; ip->Length = bswap16((UINT16)total);
+    ip->TTL = 128; ip->Protocol = 17;
+    ip->SrcAddr = 0x0101A8C0u; ip->DstAddr = 0x08080808u;
+    udp->SrcPort = bswap16(54321); udp->DstPort = bswap16(dst_port);
+    udp->Length = bswap16((UINT16)(8 + plen));
+    if (plen) memcpy(buf + 28, payload, plen);
+    WinDivertHelperCalcChecksums(buf, total, NULL, 0);
+    return total;
+}
+
+static void test_quic_filter(void)
+{
+    static UINT8 pay[1250], pkt[1400];
+    ghost_opts saved = g_opts;
+    WINDIVERT_ADDRESS out = net_addr(1), imp = net_addr(1);
+    const char *qf = engine_quic_filter();
+    UINT len;
+    int v1_init, v2_init, v1_hs, random_443, short_v1, imp_v1, direct_off;
+
+    imp.Impostor = 1;
+    memset(pay, 0, sizeof pay);
+
+    /* QUIC v1 Initial: 0xC0..0xCF, version 0x00000001, >= 1200 B */
+    pay[0] = 0xC3; pay[1] = 0x00; pay[2] = 0x00; pay[3] = 0x00; pay[4] = 0x01;
+    len = make_udp(pkt, 443, pay, 1200);
+    v1_init = WinDivertHelperEvalFilter(qf, pkt, len, &out);
+    imp_v1 = WinDivertHelperEvalFilter(qf, pkt, len, &imp);
+
+    /* Short QUIC v1 Initial (< 1200 B): not matched */
+    len = make_udp(pkt, 443, pay, 1199);
+    short_v1 = WinDivertHelperEvalFilter(qf, pkt, len, &out);
+
+    /* QUIC v2 Initial: 0xD0..0xDF, version 0x6b3343cf, >= 1200 B */
+    pay[0] = 0xD1; pay[1] = 0x6B; pay[2] = 0x33; pay[3] = 0x43; pay[4] = 0xCF;
+    len = make_udp(pkt, 443, pay, 1200);
+    v2_init = WinDivertHelperEvalFilter(qf, pkt, len, &out);
+
+    /* QUIC v1 Handshake (0xE0): not Initial */
+    pay[0] = 0xE0; pay[1] = 0x00; pay[2] = 0x00; pay[3] = 0x00; pay[4] = 0x01;
+    len = make_udp(pkt, 443, pay, 1200);
+    v1_hs = WinDivertHelperEvalFilter(qf, pkt, len, &out);
+
+    /* Arbitrary encrypted UDP 443 (e.g. VPN/game) starting with >= 0xC0: must not be dropped */
+    pay[0] = 0xC5; pay[1] = 0xAB; pay[2] = 0xCD; pay[3] = 0xEF; pay[4] = 0x12;
+    len = make_udp(pkt, 443, pay, 1200);
+    random_443 = WinDivertHelperEvalFilter(qf, pkt, len, &out);
+
+    g_opts.block_quic = 1; g_opts.tls = 1;
+    direct_off = engine_quic_active();
+    g_opts.tls = 0;
+    direct_off = direct_off && !engine_quic_active();
+    g_opts = saved;
+
+    check(v1_init && v2_init && !short_v1, "QUIC filter matches v1 and v2 Initial packets only");
+    check(!v1_hs && !random_443 && !imp_v1, "QUIC filter ignores non-Initial, non-QUIC UDP 443 and impostors");
+    check(direct_off, "QUIC block turns off automatically when TLS desync is disabled");
+}
+
 static void test_filter(void)
 {
     const char *err = NULL, *f;
@@ -262,21 +327,26 @@ static int filter_takes(const UINT8 *pkt, UINT len, int outbound)
 
 static void test_filter_match(void)
 {
-    static UINT8 hello[600], data[1300], start[700], rest[400], record_start[400], full[1400], syn[60];
+    static UINT8 hello[600], data[1300], start[700], rest[400], record_start[400], full[1400], syn[60], nontls[400];
     ghost_opts saved = g_opts;
+    WINDIVERT_ADDRESS imp = net_addr(1);
     UINT hl = (UINT)tls_build_hello(hello, sizeof hello, "example.org");
-    UINT ls = make_tcp(start, 1000, hello, hl, 0, 128), lr, la, lf, lsyn;
-    int base, name, hops;
+    UINT ls = make_tcp(start, 1000, hello, hl, 0, 128), lr, la, lf, lsyn, lnt;
+    int base, name, hops, strict;
 
+    imp.Impostor = 1;
     memset(data, 'A', sizeof data);                        /* the middle of a ClientHello */
     lr = make_tcp(rest, 3000, data, 300, 0, 128);
     lf = make_tcp(full, 3000, data, 1300, 0, 128);         /* a full segment of an upload */
     data[0] = 0x17; data[1] = 3; data[2] = 3;              /* a TLS record of application data */
     la = make_tcp(record_start, 3000, data, 300, 0, 128);
+    data[0] = 22; data[1] = 0x99; data[5] = 1;             /* non-TLS traffic on port 443 */
+    lnt = make_tcp(nontls, 3000, data, 300, 0, 128);
     lsyn = make_tcp(syn, 7000, NULL, 0, 1, 120);
 
     plain_opts();
     base = filter_takes(start, ls, 1) && !filter_takes(rest, lr, 1) && !filter_takes(syn, lsyn, 0);
+    strict = !WinDivertHelperEvalFilter(engine_filter(), start, ls, &imp) && !filter_takes(nontls, lnt, 1);
     g_opts.split_sni = 1;
     name = filter_takes(rest, lr, 1) && !filter_takes(record_start, la, 1) && !filter_takes(full, lf, 1);
     g_opts.split_sni = 0;
@@ -288,6 +358,7 @@ static void test_filter_match(void)
     hops = filter_takes(syn, lsyn, 0) && !filter_takes(rest, lr, 1);
     g_opts = saved;
     check(base, "by default only the start of a request is captured");
+    check(strict, "packet filter ignores impostor packets and non-TLS port 443 traffic");
     check(name, "split-sni and site lists also capture the rest of a ClientHello");
     check(hops, "decoys with a TTL also capture the server's SYN-ACK");
 }
@@ -347,6 +418,12 @@ static void test_late_name(void)
     engine_handle_tcp(syn, lsyn, &in, record);
     check(g_nsent == 2 && sent_same(0, p1, l1) && sent_same(1, syn, lsyn),
           "a first segment kept back is released when the rest never comes");
+    engine_reset(); g_nsent = 0;               /* retransmission of held segment: desynced once */
+    engine_handle_tcp(p1, l1, &out, record);
+    engine_handle_tcp(p1, l1, &out, record);
+    check(g_nsent == 2 && sent_same(0, p1, l1) && sent_same(1, p1, l1) ? 0 : g_nsent == 1 && sent_same(0, p1, l1),
+          "retransmitting a held first segment emits it once");
+
     hostlist_free(&g_include);
     hostlist_init(&g_include);
 
@@ -356,8 +433,47 @@ static void test_late_name(void)
     engine_handle_tcp(p2, l2, &out, record);
     ok = g_nsent == 2 && sent_same(0, p1, l1) && sent_same(1, p2, l2);
     check(ok, "an excluded name in the second segment leaves both segments untouched");
+
+    /* Retransmitting a held first segment under exclude list: desynced once (1 decoy + 2 parts = 3). */
+    engine_reset(); g_nsent = 0;
+    engine_handle_tcp(p1, l1, &out, record);
+    engine_handle_tcp(p1, l1, &out, record);
+    check(g_nsent == 3 && sent_decoy(),
+          "retransmitting a held excluded-list segment desyncs once, not twice");
     hostlist_free(&g_exclude);
     hostlist_init(&g_exclude);
+    g_opts = saved;
+}
+
+static void test_lso_and_ids(void)
+{
+    static UINT8 hello[2000], pkt[2100];
+    ghost_opts saved = g_opts;
+    WINDIVERT_ADDRESS out = net_addr(1);
+    UINT len, i, j;
+    int mtu_ok = 1, ids_ok = 1;
+
+    make_late_hello(hello, sizeof hello, "lso.example.org");
+    len = make_tcp(pkt, 1000, hello, sizeof hello, 0, 128);
+
+    plain_opts();
+    g_opts.fake_badsum = 1;
+    g_opts.fake_repeat = 2;
+    engine_reset(); g_nsent = 0;
+    engine_handle_tcp(pkt, len, &out, record);
+    for (i = 0; i < g_nsent && i < 32; i++) {
+        if (g_sent[i].len > 1460)
+            mtu_ok = 0;
+        for (j = i + 1; j < g_nsent && j < 32; j++) {
+            UINT16 id_i = ((PWINDIVERT_IPHDR)g_sent[i].pkt)->Id;
+            UINT16 id_j = ((PWINDIVERT_IPHDR)g_sent[j].pkt)->Id;
+            if (id_i == id_j)
+                ids_ok = 0;
+        }
+    }
+    check(mtu_ok && sent_rebuilds(hello, sizeof hello, 1000, NULL),
+          "oversized LSO ClientHello splits into MTU-safe segments that rebuild intact");
+    check(ids_ok && g_nsent >= 4, "generated decoys and split parts use distinct IPv4 IDs");
     g_opts = saved;
 }
 
@@ -392,6 +508,13 @@ static void test_decoy_ttl(void)
     engine_reset(); g_nsent = 0;               /* distance unknown: the configured TTL */
     engine_handle_tcp(p, l, &out, record);
     check(g_nsent == 3 && sent_ttl(0) == 8, "an unknown distance keeps the configured decoy TTL");
+
+    engine_reset(); g_nsent = 0;               /* resume clears stale hop counts */
+    lsyn = make_tcp(syn, 7000, NULL, 0, 1, 124);
+    engine_handle_tcp(syn, lsyn, &in, record);
+    engine_on_resume();
+    engine_handle_tcp(p, l, &out, record);
+    check(g_nsent == 4 && sent_ttl(1) == 8, "system resume clears learned server hop distances");
     g_opts = saved;
 }
 
@@ -435,6 +558,100 @@ static UINT make_query(UINT8 *q, const char *name)
     return i;
 }
 
+static UINT make_query_edns(UINT8 *q, const char *name, UINT16 qtype, UINT16 udp_size)
+{
+    UINT i = make_query(q, name);
+    q[i - 4] = (UINT8)(qtype >> 8);
+    q[i - 3] = (UINT8)qtype;
+    if (udp_size > 0) {
+        q[11] = 1;                             /* ARCOUNT = 1 */
+        q[i++] = 0;                            /* root name */
+        q[i++] = 0; q[i++] = 41;               /* TYPE = OPT */
+        q[i++] = (UINT8)(udp_size >> 8);
+        q[i++] = (UINT8)udp_size;              /* CLASS = UDP payload size */
+        q[i++] = 0; q[i++] = 0; q[i++] = 0; q[i++] = 0; /* extended RCODE + flags */
+        q[i++] = 0; q[i++] = 0;                /* RDLENGTH = 0 */
+    }
+    return i;
+}
+
+static UINT make_a_reply(UINT8 *r, const UINT8 *q, UINT qlen, UINT32 ttl1, UINT32 ttl2)
+{
+    UINT i = qlen;
+    memcpy(r, q, qlen);
+    r[2] = 0x81; r[3] = 0x80;                  /* QR=1, RD=1, RA=1, NOERROR */
+    r[6] = 0; r[7] = ttl2 ? 2 : 1;             /* ANCOUNT */
+    r[10] = 0; r[11] = 0;                      /* ARCOUNT = 0 */
+    /* Answer 1: compressed name 0xC00C, type A, class IN, ttl1, 4 bytes IP */
+    r[i++] = 0xC0; r[i++] = 0x0C;
+    r[i++] = 0; r[i++] = 1; r[i++] = 0; r[i++] = 1;
+    r[i++] = (UINT8)(ttl1 >> 24); r[i++] = (UINT8)(ttl1 >> 16);
+    r[i++] = (UINT8)(ttl1 >> 8);  r[i++] = (UINT8)ttl1;
+    r[i++] = 0; r[i++] = 4;
+    r[i++] = 1; r[i++] = 2; r[i++] = 3; r[i++] = 4;
+    if (ttl2) {
+        r[i++] = 0xC0; r[i++] = 0x0C;
+        r[i++] = 0; r[i++] = 1; r[i++] = 0; r[i++] = 1;
+        r[i++] = (UINT8)(ttl2 >> 24); r[i++] = (UINT8)(ttl2 >> 16);
+        r[i++] = (UINT8)(ttl2 >> 8);  r[i++] = (UINT8)ttl2;
+        r[i++] = 0; r[i++] = 4;
+        r[i++] = 5; r[i++] = 6; r[i++] = 7; r[i++] = 8;
+    }
+    return i;
+}
+
+static void test_dns_edns_and_cache(void)
+{
+    UINT8 q1[300], q2[300], qa[300], rep[512], out[512], trunc[300];
+    UINT l1, l2, la, rlen;
+    size_t olen = 0, tlen;
+
+    l1 = make_query(q1, "Example.COM");
+    l2 = make_query_edns(q2, "example.com", 1, 1232);
+    check(dns_query_udp_limit(q1, l1) == 512 &&
+          dns_query_udp_limit(q2, l2) == 1232,
+          "EDNS0 UDP payload size parsed (512 without OPT)");
+
+    l2 = make_query_edns(q2, "example.com", 1, 4096);
+    la = make_query_edns(qa, "example.com", 1, 300);
+    check(dns_query_udp_limit(q2, l2) == 1400 &&
+          dns_query_udp_limit(qa, la) == 512,
+          "EDNS0 UDP payload size clamped to [512, 1400]");
+
+    tlen = dns_build_truncated(trunc, sizeof trunc, q2, l2);
+    check(tlen == l1 && trunc[0] == q2[0] && trunc[1] == q2[1] &&
+          (trunc[2] & 0x82) == 0x82 && trunc[7] == 0 && trunc[11] == 0,
+          "oversized DNS reply builds a valid TC=1 truncated response");
+
+    rlen = make_a_reply(rep, q1, l1, 120, 20);
+    check(dns_answer_min_ttl(rep, rlen) == 20, "DNS minimum TTL extracted across answers");
+    rep[2] |= 0x02;                            /* TC=1: must not cache */
+    check(dns_answer_min_ttl(rep, rlen) == 0, "truncated DNS reply is not cached");
+    rep[2] &= (UINT8)~0x02;
+    rep[3] = (UINT8)((rep[3] & 0xF0) | 2);     /* SERVFAIL: must not cache */
+    check(dns_answer_min_ttl(rep, rlen) == 0, "SERVFAIL DNS reply is not cached");
+
+    /* Cache store, hit with distinct ID and mixed-case QNAME, miss on different QTYPE, clear */
+    rlen = make_a_reply(rep, q1, l1, 60, 0);
+    dns_cache_clear();
+    dns_cache_store(q1, l1, rep, rlen);
+    q2[0] = 0xAB; q2[1] = 0xCD;
+    l2 = make_query(q2, "eXaMpLe.CoM");
+    q2[0] = 0xAB; q2[1] = 0xCD;
+    check(dns_cache_lookup(q2, l2, out, sizeof out, &olen) &&
+          olen == rlen && out[0] == 0xAB && out[1] == 0xCD &&
+          memcmp(out + 12, q2 + 12, l2 - 16) == 0,
+          "DNS cache returns answer with caller ID and QNAME casing");
+
+    la = make_query_edns(qa, "example.com", 28, 0);        /* AAAA instead of A */
+    check(!dns_cache_lookup(qa, la, out, sizeof out, &olen),
+          "DNS cache separates record types (A vs AAAA)");
+
+    dns_cache_clear();
+    check(!dns_cache_lookup(q2, l2, out, sizeof out, &olen),
+          "DNS cache clear removes entries");
+}
+
 static void test_dns_offline(void)
 {
     UINT8 q[300], pkt[400], reply[600];
@@ -466,7 +683,9 @@ static void test_dns_offline(void)
           "DNS reply goes back to the asking program");
     check(dns_profile_valid("standard") && dns_profile_valid("adblock") &&
           dns_profile_valid("adguard") && dns_profile_valid("quad9") &&
-          !dns_profile_valid("unknown-provider"),
+          dns_profile_valid("google") && dns_profile_valid("cloudflare") &&
+          dns_profile_valid("cloudflare-sec") && dns_profile_valid("adguard-unfiltered") &&
+          dns_profile_valid("dnssb") && !dns_profile_valid("unknown-provider"),
           "DNS profile names validated");
 }
 
@@ -500,6 +719,9 @@ static void test_dns_online(void)
     t0 = GetTickCount();
     check(doh_query(q, qlen, a, sizeof a, &alen), "second query reuses the connection");
     printf("      second answer in %lu ms\n", GetTickCount() - t0);
+    dns_reset_connections();
+    check(doh_query(q, qlen, a, sizeof a, &alen) && (a[3] & 0x0F) == 0,
+          "DNS-over-HTTPS keeps answering after connection reset");
     dns_shutdown();
 
     g_opts.dns_profile = "standard";
@@ -516,6 +738,21 @@ static void test_dns_online(void)
     check(dns_init() && doh_query(q, qlen, a, sizeof a, &alen) && (a[3] & 0x0F) == 0,
           "Quad9 DNS profile answers a lookup");
     dns_shutdown();
+
+    g_opts.dns_profile = "cloudflare-sec";
+    check(dns_init() && doh_query(q, qlen, a, sizeof a, &alen) && (a[3] & 0x0F) == 0,
+          "Cloudflare security DNS profile answers a lookup");
+    dns_shutdown();
+
+    g_opts.dns_profile = "adguard-unfiltered";
+    check(dns_init() && doh_query(q, qlen, a, sizeof a, &alen) && (a[3] & 0x0F) == 0,
+          "AdGuard unfiltered DNS profile answers a lookup");
+    dns_shutdown();
+
+    g_opts.dns_profile = "dnssb";
+    check(dns_init() && doh_query(q, qlen, a, sizeof a, &alen) && (a[3] & 0x0F) == 0,
+          "DNS.SB privacy DNS profile answers a lookup");
+    dns_shutdown();
     g_opts.dns_profile = saved_profile;
 }
 
@@ -528,11 +765,12 @@ static HANDLE g_done;
 static void CALLBACK burst_worker(PTP_CALLBACK_INSTANCE inst, PVOID ctx)
 {
     UINT8 q[300], a[4096];
-    size_t alen;
+    size_t alen = 0;
+    int cached = 0;
     UINT qlen = make_query(q, (const char *)ctx);
     (void)inst;
-    q[0] = q[1] = 0;
-    if (doh_query(q, qlen, a, sizeof a, &alen)) InterlockedIncrement(&g_answered);
+    if (dns_resolve_query(q, qlen, a, sizeof a, &alen, &cached, NULL))
+        InterlockedIncrement(&g_answered);
     if (InterlockedDecrement(&g_pending) == 0) SetEvent(g_done);
 }
 
@@ -581,9 +819,11 @@ static void test_dns_burst(void)
         if (n > peak) peak = n;
     }
     ok = g_answered == 40;
-    printf("      40 lookups in %lu ms, peak %lu threads\n", GetTickCount() - t0, peak);
+    printf("      40 lookups in %lu ms, %ld upstream DoH calls, peak %lu threads\n",
+           GetTickCount() - t0, dns_doh_call_count(), peak);
     print_memory("after burst");
     check(ok, "burst of 40 lookups answered");
+    check(dns_doh_call_count() <= 16, "duplicate concurrent DNS queries are coalesced/cached");
     check(peak <= 28, "DNS burst stays within a few threads (shared pool: about 57)");
     dns_shutdown();
     CloseHandle(g_done);
@@ -596,12 +836,15 @@ int selftest_run(int with_network)
     test_segments();
     test_checksum();
     test_filter();
+    test_quic_filter();
     test_filter_match();
     test_filter_combinations();
     test_late_name();
+    test_lso_and_ids();
     test_decoy_ttl();
     test_hostlist();
     test_dns_offline();
+    test_dns_edns_and_cache();
     test_dns_default();
     if (with_network) { test_dns_online(); test_dns_burst(); }
     printf(g_failed ? "SELFTEST FAILED (%d)\n" : "SELFTEST OK\n", g_failed);

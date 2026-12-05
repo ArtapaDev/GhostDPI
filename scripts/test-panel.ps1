@@ -30,6 +30,7 @@ $script:CurrentArgs = ''
 $script:Plan = @{}
 $script:DefaultFail = @()
 $script:Tried = New-Object System.Collections.Generic.List[string]
+$script:TriedTimeouts = New-Object System.Collections.Generic.List[int]
 function Start-Process { param($FilePath, $WorkingDirectory, $WindowStyle, [switch]$PassThru, $ArgumentList)
     $script:CurrentArgs = "$ArgumentList"; $script:Tried.Add($script:CurrentArgs)
     return [pscustomobject]@{ HasExited = $false; Id = 0 } }
@@ -47,6 +48,7 @@ function Get-PlanFail([string]$Key) {
 }
 function Invoke-Probe([string[]]$Hosts, [string[]]$Ips = $null, [int]$TimeoutMs = 0) {
     if ($Ips) { return @($Hosts | ForEach-Object { [pscustomobject]@{ Host = $_; Tls = $true } }) }
+    $script:TriedTimeouts.Add($TimeoutMs)
     # With an exclude file the engine leaves those sites alone: they do as they did under Direct.
     $key = $script:CurrentArgs; $spared = @()
     if ($key -match '^(.*?)\s*--exclude-file\s+"?([^"]+)"?$') { $key = $Matches[1]; $spared = @(Get-Content -LiteralPath $Matches[2]) }
@@ -73,7 +75,7 @@ function New-TestState([int]$Strategy = 0, [string[]]$Sites = @()) {
                               listMode = 'all'; exclude = @(); include = @(); sites = $Sites; manualStrategy = $false }
 }
 function Run([hashtable]$Plan, [string[]]$DefaultFail, $State) {
-    $script:Plan = $Plan; $script:DefaultFail = $DefaultFail; $script:Tried.Clear()
+    $script:Plan = $Plan; $script:DefaultFail = $DefaultFail; $script:Tried.Clear(); $script:TriedTimeouts.Clear()
     return Find-WorkingStrategy $State
 }
 Initialize-Language 'en'
@@ -83,6 +85,7 @@ $r = Run @{ $light = @($cdn); $balanced = @($cdn, 'gateway.discord.gg') } $prior
 Check 'nothing opens all' $r.Index -1
 Check 'Light opens more built-in sites, so it is installed' "$($r.Safe)/$($r.SafeTtl)/$(@($r.Spare).Count)" '1/0/0'
 Check 'every preset and 12 TTL runs tried' $script:Tried.Count 20
+Check 'Direct gets 3000 ms timeout; other presets get 2000 ms' "$($script:TriedTimeouts[0])/$($script:TriedTimeouts[1])" '3000/2000'
 
 # 2. A tie: Balanced keeps it, even after the saved preset (Strong) and Direct.
 $r = Run @{ $light = @($cdn); $balanced = @($cdn); $strong = @($cdn) } $priority (New-TestState 2)
@@ -179,6 +182,12 @@ function Write-Step([string]$Text) { $script:Steps += @($Text) }
 function Write-Info([string]$Text) { $script:Infos += @($Text) }
 function Write-Bad([string]$Text) { Write-Host "  bad: $Text" }
 function Restore-PreviousService { }
+$script:NetOptCalls = New-Object System.Collections.Generic.List[string]
+function Invoke-NetworkOptimize($State, [switch]$OnlyDoh, [switch]$SkipDoh) {
+    if ($OnlyDoh) { $script:NetOptCalls.Add('OnlyDoh'); return $false }
+    if ($SkipDoh) { $script:NetOptCalls.Add('SkipDoh') }
+    else { $script:NetOptCalls.Add('All') }
+}
 $script:Steps = @(); $script:Infos = @()
 Invoke-Install *> $null
 Check 'manual: kept, not measured' ($script:Installed -like '--split-sni --fake-badsum --fake-badseq --fake-repeat 2*') True
@@ -187,6 +196,7 @@ Check 'manual: tells how to measure again' ($script:Infos -contains (T 'inst_inf
 Check 'manual: still manual after repair' $script:Saved.manualStrategy True
 Check 'manual: a failed check points to Automatic, not [1]' $script:SummaryManual True
 Check 'manual: the failure text names Automatic' ((T 'acc_bad_manual' @(5, 5)) -like '*[0]*') True
+Check 'install: DoH check runs before install, NIC optimization after' ($script:NetOptCalls -join ',') 'OnlyDoh,SkipDoh'
 
 # ---- automatic: a partial result names the preset with its TTL and installs both
 $handState.manualStrategy = $false
@@ -220,6 +230,12 @@ Set-Content -LiteralPath $HostsFile -Value '' -Encoding ASCII
 $picked = New-TestState 2; $picked.manualStrategy = $true
 Check 'label: manual' (Get-StrategyLabel $picked) 'Strong (picked by hand)'
 Check 'label: auto' (Get-StrategyLabel (New-TestState 1)) 'Light'
+Check 'quic: off in Direct mode even when quic pref is on' (Test-QuicActive (New-TestState 7)) False
+Check 'quic: on in Balanced mode when quic pref is on' (Test-QuicActive (New-TestState 0)) True
+$qOff = New-TestState 0; $qOff.quic = $false
+Check 'quic: off in Balanced mode when quic pref is off' (Test-QuicActive $qOff) False
+$trayText = [IO.File]::ReadAllText((Join-Path $ScriptDir 'tray.ps1'), [Text.Encoding]::UTF8)
+Check 'tray: version matches panel' ([regex]::Match($trayText, "\`$AppVersion\s*=\s*'([^']+)'").Groups[1].Value) $AppVersion
 Initialize-Language 'tr'
 Check 'cpu 0 is formatted (tr)' ((T 'cpu_unit' @(0.0)) -notmatch '\{0') True
 Check 'cpu 0 is formatted (en)' (($script:LangDict.en.cpu_unit -f 0.0) -notmatch '\{0') True
@@ -240,6 +256,89 @@ Check 'state: junk is automatic' (Get-State).manualStrategy False
 Check 'state: spared sites read and cleaned' ((Get-State).autoExclude -join ',') 'rbxcdn.com'
 '{"strategy":1}' | Set-Content -LiteralPath $tmp -Encoding UTF8
 Check 'state: 1.5.1 file spares nothing' @((Get-State).autoExclude).Count 0
+'{"dnsProfile":"cloudflare-sec"}' | Set-Content -LiteralPath $tmp -Encoding UTF8
+Check 'state: cloudflare-sec profile kept' (Get-State).dnsProfile 'cloudflare-sec'
+'{"dnsProfile":"dnssb"}' | Set-Content -LiteralPath $tmp -Encoding UTF8
+Check 'state: dnssb profile kept' (Get-State).dnsProfile 'dnssb'
+'{"dnsProfile":"adguard-unfiltered"}' | Set-Content -LiteralPath $tmp -Encoding UTF8
+Check 'state: adguard-unfiltered profile kept' (Get-State).dnsProfile 'adguard-unfiltered'
+
+# ---- 4-tier DNS wizard & fastest-DNS selection
+$bench = @(
+    [pscustomobject]@{ Profile = 'cloudflare'; Ok = $true;  DohMs = 44; CdnTcpMs = 42; Score = 128 },
+    [pscustomobject]@{ Profile = 'google';     Ok = $true;  DohMs = 23; CdnTcpMs = 5;  Score = 33 },
+    [pscustomobject]@{ Profile = 'quad9';      Ok = $false; DohMs = 0;  CdnTcpMs = 0;  Score = 0 },
+    [pscustomobject]@{ Profile = 'adguard-unfiltered'; Ok = $true; DohMs = 46; CdnTcpMs = 15; Score = 76 }
+)
+Check 'dns bench: picks lowest score among passing servers' (Select-BestDns $bench).Profile 'google'
+Check 'dns bench: returns null when all fail' ($null -eq (Select-BestDns @([pscustomobject]@{ Profile = 'google'; Ok = $false; Score = 10 }))) True
+
+Check 'wizard: tier 1 speed picks fastest' (Resolve-DnsChoice '1' $false $false 'google') 'google'
+Check 'wizard: tier 1 + adblock uses adblock' (Resolve-DnsChoice '1' $true $false 'google') 'adblock'
+Check 'wizard: tier 2 privacy uses cloudflare' (Resolve-DnsChoice '2' $false $false 'google') 'cloudflare'
+Check 'wizard: tier 2 + malware uses cloudflare-sec' (Resolve-DnsChoice '2' $false $true 'google') 'cloudflare-sec'
+Check 'wizard: tier 3 security uses quad9' (Resolve-DnsChoice '3' $false $false 'google') 'quad9'
+Check 'wizard: tier 4 max privacy uses dnssb' (Resolve-DnsChoice '4' $false $false 'google') 'dnssb'
+Check 'wizard: tier 4 + adblock uses adblock' (Resolve-DnsChoice '4' $true $false 'google') 'adblock'
+
+# ---- every DNS profile has EN and TR labels
+$allLabelsOk = $true
+foreach ($lg in 'en', 'tr') {
+    Initialize-Language $lg
+    foreach ($pk in $DnsProfileKeys) {
+        if ((Get-DnsShort $pk) -eq "dns_${pk}_short" -or (Get-DnsDesc $pk) -eq "dns_${pk}_desc") { $allLabelsOk = $false }
+    }
+}
+Check 'dns profiles: all 8 profiles have EN and TR labels' $allLabelsOk True
+
+# ---- Windows DoH bypass detection
+$dohList = @(
+    [pscustomobject]@{ ServerAddress = '1.1.1.1'; AutoUpgrade = $true },
+    [pscustomobject]@{ ServerAddress = '8.8.8.8'; AutoUpgrade = $false }
+)
+Check 'doh bypass: detects active AutoUpgrade IP' ((Find-DohBypassIps @('1.1.1.1', '8.8.8.8') $dohList) -join ',') '1.1.1.1'
+Check 'doh bypass: clean when active IP has AutoUpgrade off' ((Find-DohBypassIps @('8.8.8.8', '8.8.4.4') $dohList) -join ',') ''
+
+# ---- clearer adblock wording & provider visibility
+Initialize-Language 'en'
+Check 'adblock short names AdGuard (en)' ((Get-DnsShort 'adblock') -like '*AdGuard*') True
+Check 'adblock prompt names chosen provider and AdGuard (en)' ((T 'dns_wiz_ask_adblock_replace' @('Google')) -like '*Google*AdGuard*') True
+Initialize-Language 'tr'
+Check 'adblock short names AdGuard (tr)' ((Get-DnsShort 'adblock') -like '*AdGuard*') True
+Check 'adblock prompt names chosen provider and AdGuard (tr)' ((T 'dns_wiz_ask_adblock_replace' @('Google')) -like '*Google*AdGuard*') True
+
+# ---- failure cause classification & self-healing
+$mixed = @(
+    [pscustomobject]@{ Host = 'a'; Tls = $true;  Dns = $true;  Tcp = $true;  Error = '' },
+    [pscustomobject]@{ Host = 'b'; Tls = $false; Dns = $false; Tcp = $false; Error = 'dns' },
+    [pscustomobject]@{ Host = 'c'; Tls = $false; Dns = $true;  Tcp = $false; Error = 'tcp-timeout' },
+    [pscustomobject]@{ Host = 'd'; Tls = $false; Dns = $true;  Tcp = $true;  Error = 'tls-timeout' },
+    [pscustomobject]@{ Host = 'e'; Tls = $false; Dns = $true;  Tcp = $true;  Error = 'tls-cert' },
+    [pscustomobject]@{ Host = 'f'; Tls = $false; Dns = $true;  Tcp = $true;  Error = 'tls-reset' }
+)
+$fc = Get-FailureCauses $mixed
+Check 'failure causes: classifies all 5 failure kinds accurately' "$($fc.Total)/$($fc.Dns)/$($fc.TcpFail)/$($fc.TlsTimeout)/$($fc.TlsCert)/$($fc.TlsReset)" '5/1/1/1/1/1'
+$fcEmpty = Get-FailureCauses @([pscustomobject]@{ Host = 'ok'; Tls = $true; Dns = $true; Tcp = $true; Error = '' })
+Check 'failure causes: zero when all pass' $fcEmpty.Total 0
+
+$script:DohFixedIps = @()
+$script:Rechecked = $false
+function Get-WindowsDohBypass { return @('1.1.1.1') }
+function Repair-WindowsDohBypass([string[]]$Ips) { $script:DohFixedIps = $Ips; return $true }
+function Read-YesNo([string]$Question) { return $true }
+function Invoke-Probe([string[]]$Hosts, [string[]]$Ips = $null, [int]$TimeoutMs = 0) {
+    $script:Rechecked = $true
+    return @($Hosts | ForEach-Object { [pscustomobject]@{ Host = $_; Tls = $true; TcpMs = 10; TlsMs = 20; Error = '' } })
+}
+$fixState = New-TestState 0
+Resolve-AccessFailures $fixState @([pscustomobject]@{ Host = 'discord.com'; Tls = $false; Dns = $false; Tcp = $false; Error = 'dns' }) @('discord.com') @()
+Check 'self-heal: repairs Windows DoH bypass on DNS failure' ($script:DohFixedIps -join ',') '1.1.1.1'
+Check 'self-heal: re-probes access after repair' $script:Rechecked True
+
+# ---- version parity across engine and scripts
+$commonH = [IO.File]::ReadAllText((Join-Path $RootDir 'engine\common.h'), [Text.Encoding]::UTF8)
+Check 'engine: common.h version matches panel' ([regex]::Match($commonH, 'GHOSTDPI_VERSION\s+"([^"]+)"').Groups[1].Value) $AppVersion
+
 Remove-Item -LiteralPath $tmp -Force
 Remove-Item -LiteralPath $HostsFile -Force -ErrorAction SilentlyContinue
 

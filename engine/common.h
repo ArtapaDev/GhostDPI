@@ -11,7 +11,7 @@
 #include "windivert.h"
 #include "hostlist.h"
 
-#define GHOSTDPI_VERSION "1.5.4"
+#define GHOSTDPI_VERSION "1.5.5"
 #define GHOSTDPI_SERVICE L"GhostDPI"
 
 /* Byte order helpers (network <-> host); avoids pulling in Winsock. */
@@ -56,6 +56,8 @@ void engine_reset(void);       /* new decoy, nothing learned or pending */
 void engine_handle_tcp(const UINT8 *pkt, UINT len, const WINDIVERT_ADDRESS *addr, emit_fn emit);
 const char *engine_filter(void);
 const char *engine_quic_filter(void);
+int  engine_quic_active(void);
+void engine_on_resume(void);
 UINT build_segment(UINT8 *out, UINT cap, const UINT8 *pkt, UINT hdr_len, UINT tcp_off,
                    const UINT8 *payload, UINT plen, UINT32 seq_off,
                    int ttl, int badseq);
